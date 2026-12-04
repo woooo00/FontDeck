@@ -1,4 +1,9 @@
-/** 全量扫描：目录 + 注册表 → 字体索引 */
+/**
+ * 全量/增量扫描：目录 + 注册表 → 字体索引
+ *
+ * 传了 cache 就是增量模式：没变过的字体文件直接复用上次的解析结果，
+ * 只解析新增和改动过的（判据是「大小 + 修改时间」）。
+ */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +21,7 @@ import {
   makeFaceId,
   parseFontFile,
 } from "./parse.js";
+import type { ScanCache } from "./scanCache.js";
 import type { FontFace, FontHealth, FontIndex, ScanStats } from "./types.js";
 
 export interface ScanOptions {
@@ -24,6 +30,8 @@ export interface ScanOptions {
   /** 小于该字节数且已注册的字体标记为可疑（残片/子集） */
   suspiciousSize?: number;
   onProgress?: (done: number, total: number, current: string) => void;
+  /** 解析缓存：命中就跳过解析（见 scanCache.ts） */
+  cache?: ScanCache;
 }
 
 const DEFAULT_SUSPICIOUS = 20 * 1024;
@@ -167,6 +175,14 @@ export function scanFonts(options: ScanOptions = {}): FontIndex {
 
   const faces: FontFace[] = [];
   const knownPaths = new Set<string>();
+  const cache = options.cache;
+  // 计数按「这一次扫描」算：装完字体要重扫一遍，日志里应该是这一轮的命中数
+  if (cache) {
+    cache.hits = 0;
+    cache.misses = 0;
+    cache.reusedFaces = 0;
+    cache.dirty = false;
+  }
   let done = 0;
   let total = 0;
   for (const t of targets) total += listFiles(t.dir).length;
@@ -189,15 +205,65 @@ export function scanFonts(options: ScanOptions = {}): FontIndex {
       }
 
       stats.scannedFiles++;
-      const result = parseFontFile(file, scope);
-      if (result.error) {
-        stats.errors.push({ file, error: result.error });
+
+      /*
+       * 缓存命中判据：路径（已规范化）+ 大小 + 修改时间。
+       * 时间留 1ms 容差，避免文件系统时间戳精度（FAT 2s、网络盘 1s）
+       * 让每次启动都判成「改过」。
+       */
+      const key = normalizePath(file);
+      let parsed: FontFace[] | null = null;
+      const cached = cache?.entries.get(key);
+      if (cached) {
+        try {
+          const st = fs.statSync(file);
+          if (st.size === cached.size && Math.abs(st.mtimeMs - cached.mtimeMs) < 1) {
+            parsed = cached.faces;
+            cache!.hits++;
+            cache!.reusedFaces += parsed.length;
+          }
+        } catch {
+          /* stat 失败就当没命中，下面走解析并报错 */
+        }
       }
-      for (const face of result.faces) {
-        applyRegistration(face, lookup, suspiciousSize);
-        faces.push(face);
+
+      if (!parsed) {
+        const result = parseFontFile(file, scope);
+        if (result.error) {
+          stats.errors.push({ file, error: result.error });
+        }
+        parsed = result.faces;
+        if (cache) {
+          cache.misses++;
+          // 解析失败的（faces 为空）不进缓存，下次启动再试一遍
+          try {
+            const st = fs.statSync(file);
+            cache.entries.set(key, { size: st.size, mtimeMs: st.mtimeMs, faces: result.faces });
+            cache.dirty = true;
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+
+      for (const face of parsed) {
+        // 必须拷贝：缓存里那份要保持「未套注册状态」的原样，
+        // 否则下次命中时会把上一轮的 registered / health 带进来
+        const copy = { ...face };
+        applyRegistration(copy, lookup, suspiciousSize);
+        faces.push(copy);
       }
       options.onProgress?.(done, total, base);
+    }
+  }
+
+  // 文件被删了/改名了，缓存条目也要跟着清掉，否则缓存文件只涨不消
+  if (cache) {
+    for (const key of [...cache.entries.keys()]) {
+      if (!knownPaths.has(key)) {
+        cache.entries.delete(key);
+        cache.dirty = true;
+      }
     }
   }
 

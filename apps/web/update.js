@@ -304,21 +304,43 @@
 
   /* ---------------------------------------------------------------- 下载与安装 */
 
-  /** 优先取增量包（只有 app + panel，十几 MB），没有再退完整包 */
+  /**
+   * 优先取增量包（只有 app + panel，十几 MB），没有再退完整包。
+   *
+   * 顺带把 asset 的 digest 带出去（GitHub 2024 起给 Release 资产算 sha256）。
+   * 服务端会用它对下载下来的包再做一次校验 —— 有了它，「下到的到底是
+   * 不是发布者上传的那个文件」才有人负责，而不是只信传输层。
+   */
   function pickAsset(release) {
     var assets = Array.isArray(release.assets) ? release.assets : [];
     var i;
     for (i = 0; i < assets.length; i++) {
       if (/-update\.zip$/i.test(String(assets[i].name || "")) && assets[i].browser_download_url) {
-        return { url: assets[i].browser_download_url, size: Number(assets[i].size || 0), name: assets[i].name };
+        return {
+          url: assets[i].browser_download_url,
+          size: Number(assets[i].size || 0),
+          name: assets[i].name,
+          digest: String(assets[i].digest || "")
+        };
       }
     }
     for (i = 0; i < assets.length; i++) {
       if (/\.zip$/i.test(String(assets[i].name || "")) && assets[i].browser_download_url) {
-        return { url: assets[i].browser_download_url, size: Number(assets[i].size || 0), name: assets[i].name };
+        return {
+          url: assets[i].browser_download_url,
+          size: Number(assets[i].size || 0),
+          name: assets[i].name,
+          digest: String(assets[i].digest || "")
+        };
       }
     }
     return null;
+  }
+
+  /** "sha256:ab12…" → "ab12…"；拿不到或不合法就返回空 */
+  function sha256Of(asset) {
+    var m = /^sha256:([0-9a-f]{64})$/i.exec(String((asset && asset.digest) || ""));
+    return m ? m[1].toLowerCase() : "";
   }
 
   function sleep(ms) {
@@ -368,7 +390,11 @@
 
     setProgress(0, "正在准备…");
 
-    postJson("/api/update/install", { version: info.latest, url: info.asset.url })
+    postJson("/api/update/install", {
+      version: info.latest,
+      url: info.asset.url,
+      sha256: sha256Of(info.asset)
+    })
       .then(function (r) {
         if (!r || !r.ok) throw new Error((r && r.error) || "无法开始更新");
         return poll(info);

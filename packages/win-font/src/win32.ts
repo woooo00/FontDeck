@@ -5,6 +5,7 @@
  * 全部走 koffi 直调，不碰 reg.exe（本机被封）。
  */
 import koffi from "koffi";
+import path from "node:path";
 
 /*
  * koffi 的官方 d.ts 没有导出库句柄 / 函数指针的类型名，`KoffiLib`
@@ -18,6 +19,7 @@ const HKEY_CURRENT_USER = 0x80000001n;
 const FONTS_SUBKEY = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
 
 const KEY_SET_VALUE = 0x0002;
+const KEY_QUERY_VALUE = 0x0001;
 const REG_SZ = 1;
 
 const HWND_BROADCAST = 0xffffn;
@@ -34,6 +36,7 @@ let fns: {
   RegCreateKeyExW: KoffiFunction;
   RegSetValueExW: KoffiFunction;
   RegDeleteValueW: KoffiFunction;
+  RegEnumValueW: KoffiFunction;
   RegCloseKey: KoffiFunction;
   RegOpenKeyExW: KoffiFunction;
   AddFontResourceW: KoffiFunction;
@@ -60,6 +63,14 @@ function ensureLoaded() {
     ) as KoffiFunction,
     RegDeleteValueW: advapi32.func(
       "long __stdcall RegDeleteValueW(uintptr_t hKey, str16 lpValueName)"
+    ) as KoffiFunction,
+    /*
+     * 枚举值。最后四个参数都要真实内存：值名和数据是输出缓冲，
+     * 长度是「进=容量、出=实际写入」，所以声明成 _Inout_ 指针；
+     * 类型只是 out 的 DWORD，reserved 必须传 null。
+     */
+    RegEnumValueW: advapi32.func(
+      "long __stdcall RegEnumValueW(uintptr_t hKey, uint32_t dwIndex, void *lpValueName, _Inout_ uint32_t *lpcchValueName, void *lpReserved, _Out_ uint32_t *lpType, void *lpData, _Inout_ uint32_t *lpcbData)"
     ) as KoffiFunction,
     RegCloseKey: advapi32.func(
       "long __stdcall RegCloseKey(uintptr_t hKey)"
@@ -135,6 +146,73 @@ export function deleteFontRegistryValue(regName: string): boolean {
   } finally {
     RegCloseKey(hKey);
   }
+}
+
+/** 列出 HKCU 字体键下所有登记：[值名（注册名）, 值数据（文件路径）] */
+export function listFontRegistryValues(): Array<{ name: string; data: string }> {
+  const { RegEnumValueW, RegCloseKey } = ensureLoaded();
+  const hKey = openFontsKey(KEY_SET_VALUE | KEY_QUERY_VALUE);
+  const out: Array<{ name: string; data: string }> = [];
+  /* 单个值名上限 16383 字符，实测字体注册名都远小于 512，留足余量 */
+  const nameBuf = Buffer.alloc(1024 * 2);
+  const dataBuf = Buffer.alloc(8192 * 2);
+  try {
+    for (let i = 0; i < 20000; i++) {
+      const nameLen = [1024];
+      const dataLen = [8192];
+      const type = [0];
+      const rc = RegEnumValueW(
+        hKey,
+        i,
+        nameBuf,
+        nameLen,
+        null,
+        type,
+        dataBuf,
+        dataLen
+      );
+      /* 234 = ERROR_MORE_DATA（缓冲不够），跳过这一条继续，别整轮中断 */
+      if (rc !== ERROR_SUCCESS && rc !== 234) break;
+      if (rc === ERROR_SUCCESS) {
+        const name = nameBuf
+          .toString("utf16le", 0, Math.max(0, (nameLen[0] || 0) * 2))
+          .replace(/\0+$/, "");
+        const data = dataBuf
+          .toString("utf16le", 0, Math.max(0, dataLen[0] || 0))
+          .replace(/\0+$/, "");
+        if (name) out.push({ name, data });
+      }
+    }
+  } finally {
+    RegCloseKey(hKey);
+  }
+  return out;
+}
+
+/**
+ * 按文件路径删登记 —— 不靠「家族名 + (TrueType)」去猜。
+ *
+ * 只认**值里带完整路径且等于目标**的条目。Windows 给系统字体存的是裸文件名
+ * （`msyh.ttc`），用户级字体才存完整路径；裸文件名的那批一律不碰，宁可留一条
+ * 删不掉的登记（界面上会显示「文件丢失」），也绝不误伤系统字体。
+ */
+export function deleteFontRegistryValuesByPath(filePath: string): string[] {
+  const target = path.resolve(filePath).toLowerCase().replace(/\\/g, "/");
+  const removed: string[] = [];
+  for (const e of listFontRegistryValues()) {
+    const v = String(e.data || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .toLowerCase();
+    if (!v || v.indexOf("/") < 0) continue;
+    if (v !== target) continue;
+    try {
+      if (deleteFontRegistryValue(e.name)) removed.push(e.name);
+    } catch {
+      /* 单条失败继续 */
+    }
+  }
+  return removed;
 }
 
 /* ------------------------------------------------------------------ */

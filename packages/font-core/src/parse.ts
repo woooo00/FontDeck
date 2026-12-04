@@ -62,28 +62,193 @@ function pickLang(
   return v && v.trim() ? v.trim() : undefined;
 }
 
+/**
+ * 名称关键词表，顺序即优先级。
+ *
+ * 衬线排在书写体前面是有意的：「书宋」「报宋」这种名字同时命中「书」和「宋」，
+ * 先判书法就错了。真正的书法体（楷/隶/行/草）名字里不含宋/明，不受影响。
+ *
+ * 只收「名字里就有答案」的。像 Playfair Display 这种把 Display 当款式词的，
+ * 不能因为出现 display 就归到展示体，所以英文的 display/decor 一律不进词表，
+ * 交给几何判据。
+ */
+const NAME_RULES: { re: RegExp; cat: FontCategory }[] = [
+  { re: /mono|code|consol|等宽|固定|monospace/, cat: "monospace" },
+  {
+    // 西文 serif/times/…；中文 宋/明/仿宋；日文 明朝/ミンゴ；韩文 명조/바탕
+    // 拼音名（SimSun / FangSong / KozMin）也一并认：中文系统字体的英文名比中文名还稳定
+    re: /serif|mincho|明朝|ミンゴ|宋|明體|明体|times|georgia|garamond|palatino|bodoni|didot|baskerville|caslon|명조|바탕|simsun|fangsong|songti|kozmin/,
+    cat: "serif",
+  },
+  {
+    // 西文 sans/gothic/helvetica；中文 黑/圆/等线/雅黑/苹方；日文 ゴシック；韩文 고딕
+    re: /sans|gothic|ゴシック|黑|哥特|雅黑|等线|圆体|幼圆|고딕|helvetica|arial|苹方|pingfang|普惠|方圆|冬青|兰亭|simhei|heiti|kaku/,
+    cat: "sans-serif",
+  },
+  {
+    // 书写/书法体
+    re: /script|handwrit|brush|callig|kai|楷|隶|隸|魏|篆|行书|行楷|草|手写|碑|舒体|书体|瑶|笔|simkai|kaiti/,
+    cat: "script",
+  },
+  {
+    // 展示/装饰体：只收名字里明确的装饰词
+    re: /ornament|blackletter|fraktur|stencil|彩云|琥珀|少女|卡通|综艺|装饰|海报|标题字/,
+    cat: "display",
+  },
+  { re: /symbol|dingbat|wingding|webding|emoji|符号/, cat: "symbol" },
+];
+
+/* ---------------- 字形几何：衬线判据 ---------------- */
+
+type Point = [number, number];
+
+/** 把字形轮廓采样成点集（直线段 8 等分，贝塞尔 8 段）。只用来量宽度，不求精确。 */
+function sampleGlyphPoints(glyph: any): Point[] {
+  const pts: Point[] = [];
+  const cmds = glyph?.path?.commands ?? [];
+  let cx = 0;
+  let cy = 0;
+  let sx = 0;
+  let sy = 0;
+  const push = (x: number, y: number) => pts.push([x, y]);
+
+  for (const c of cmds) {
+    const a = c.args ?? [];
+    if (c.command === "moveTo") {
+      cx = a[0];
+      cy = a[1];
+      sx = cx;
+      sy = cy;
+      push(cx, cy);
+    } else if (c.command === "lineTo") {
+      const nx = a[0];
+      const ny = a[1];
+      // 直线段也要采样：只留端点的话，矩形笔画在中段一个点都没有，
+      // 下面按高度分带量宽度会得到 NaN（无衬线 I 就是四点的矩形）。
+      for (let i = 1; i <= 8; i++) push(cx + ((nx - cx) * i) / 8, cy + ((ny - cy) * i) / 8);
+      cx = nx;
+      cy = ny;
+    } else if (c.command === "quadraticCurveTo") {
+      const [x1, y1, x2, y2] = a;
+      for (let i = 1; i <= 8; i++) {
+        const t = i / 8;
+        const u = 1 - t;
+        push(u * u * cx + 2 * u * t * x1 + t * t * x2, u * u * cy + 2 * u * t * y1 + t * t * y2);
+      }
+      cx = x2;
+      cy = y2;
+    } else if (c.command === "bezierCurveTo") {
+      const [x1, y1, x2, y2, x3, y3] = a;
+      for (let i = 1; i <= 8; i++) {
+        const t = i / 8;
+        const u = 1 - t;
+        push(
+          u * u * u * cx + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x3,
+          u * u * u * cy + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y3
+        );
+      }
+      cx = x3;
+      cy = y3;
+    } else if (c.command === "closePath") {
+      // 闭合的那条边本身也要采样：无衬线的 I 是个四点矩形，
+      // 右边那条竖线就是 closePath 画出来的，漏掉它中段一个点都没有。
+      for (let i = 1; i <= 8; i++) push(cx + ((sx - cx) * i) / 8, cy + ((sy - cy) * i) / 8);
+      cx = sx;
+      cy = sy;
+    }
+  }
+  return pts;
+}
+
+/**
+ * 衬线判据：大写 I 的「上端墨迹宽 / 中段墨迹宽」。
+ *
+ * 无衬线 I 是一根等宽的竖条，两段宽度相同，比值 ≈ 1.00；
+ * 衬线 I 上下有横衬，顶端明显比中段宽，实测本机字体 p10 ≈ 1.8、p50 ≈ 2.4。
+ * 比字体名和 panose 都靠得住：本机 65 个未分类家族里，panose 的
+ * bFamilyType 有一半是 0（未指定），sFamilyClass 全是 0。
+ *
+ * 返回 null 表示这个字体的 I 不可信（没有该字形、太小、或装饰得离谱），
+ * 宁可留未分类也不猜。
+ */
+function serifnessRatio(font: any): number | null {
+  try {
+    const upm: number = font.unitsPerEm || 1000;
+    const cp = 0x49; // I
+    if (typeof font.hasGlyphForCodePoint === "function" && !font.hasGlyphForCodePoint(cp)) {
+      return null;
+    }
+    const pts = sampleGlyphPoints(font.glyphForCodePoint(cp));
+    if (pts.length < 16) return null;
+
+    let yMin = Infinity;
+    let yMax = -Infinity;
+    for (const [, y] of pts) {
+      if (y < yMin) yMin = y;
+      if (y > yMax) yMax = y;
+    }
+    const h = yMax - yMin;
+    // 大写高度不足 0.4em，说明这个 I 被画成了装饰块，量出来的宽度没有意义
+    if (h < 0.4 * upm) return null;
+
+    const widthBetween = (lo: number, hi: number) => {
+      let mn = Infinity;
+      let mx = -Infinity;
+      for (const [x, y] of pts) {
+        const t = (y - yMin) / h;
+        if (t >= lo && t <= hi) {
+          if (x < mn) mn = x;
+          if (x > mx) mx = x;
+        }
+      }
+      return mx - mn;
+    };
+
+    const mid = widthBetween(0.45, 0.55);
+    // 极细字重（Thin / ExtraLight）的竖笔只有 0.01~0.02em 宽，门槛放到 0.01em，
+    // 否则 Montserrat Thin、Poppins Thin 这类永远判不出来。
+    if (!(mid > 0.01 * upm)) return null;
+    return widthBetween(0.93, 1) / mid;
+  } catch {
+    return null;
+  }
+}
+
+function classifyByName(names: string): FontCategory | null {
+  for (const rule of NAME_RULES) {
+    if (rule.re.test(names)) return rule.cat;
+  }
+  return null;
+}
+
 function classifyCategory(font: any): FontCategory {
   // 顺序很重要：字体名关键词优先。
   // sFamilyClass 很多字体乱填或为 0（Malgun Gothic 就被填成了 script），
-  // 名称命中的可信度反而更高。
+  // 名称命中的可信度反而更高。日文/韩文本地名也要一起看，否则 Kozuka、
+  // Malgun 这类只带本地名的字体永远归不出来。
+  const records = font.name?.records ?? {};
+  const localNames = ["zh", "ja", "ko"]
+    .flatMap((lang) => [
+      pickLang(records.fontFamily, lang),
+      pickLang(records.preferredFamily, lang),
+    ])
+    .filter(Boolean)
+    .join(" ");
+
   const names = [
     font.postscriptName,
     font.familyName,
     font.fullName,
     font.name?.records?.fontFamily?.en,
-    font.name?.records?.fontFamily?.zh,
     font.name?.records?.preferredFamily?.en,
-    font.name?.records?.preferredFamily?.zh,
+    localNames,
   ]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
 
-  if (/mono|code|consol|等宽|固定|monospace/.test(names)) return "monospace";
-  if (/script|hand|brush|kai|楷|行书|草|手写|笔/.test(names)) return "script";
-  if (/serif|mincho|明朝|宋|times|georgia|garamond|명조|바탕/.test(names)) return "serif";
-  if (/sans|gothic|ゴシック|黑|哥特|雅黑|고딕|helvetica|arial|苹方|pingfang/.test(names))
-    return "sans-serif";
+  const byName = classifyByName(names);
+  if (byName) return byName;
 
   // 名称判不出来，再看 OS/2
   let familyClass = 0;
@@ -102,7 +267,7 @@ function classifyCategory(font: any): FontCategory {
   if (familyClass === 10) return "script";
   if (familyClass === 12) return "symbol";
 
-  // 最后用 PANOSE
+  // 再用 PANOSE
   try {
     const panose = font["OS/2"]?.panose;
     if (panose) {
@@ -118,6 +283,18 @@ function classifyCategory(font: any): FontCategory {
     }
   } catch {
     /* ignore */
+  }
+
+  /*
+   * 最后一招：量字形。前面全判不出来的，基本都是网页字体/免费字体
+   * （Montserrat、Poppins、Gilroy 这一类），元数据整片留空。
+   * 阈值取 1.3 / 1.7，中间那段（实测不足全部字体 1%）继续留未分类，
+   * 不硬猜——设计师对「衬线/无衬线」标错比留空更敏感。
+   */
+  const ratio = serifnessRatio(font);
+  if (ratio !== null) {
+    if (ratio <= 1.3) return "sans-serif";
+    if (ratio >= 1.7 && ratio <= 4.5) return "serif";
   }
 
   return "unknown";

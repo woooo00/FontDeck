@@ -169,34 +169,72 @@ function fdApplyFont(psName) {
             return '{"ok":false,"error":"没有选中任何对象"}';
         }
         var changed = 0;
+        var failed = 0;
+        var firstError = "";
         for (var i = 0; i < app.selection.length; i++) {
             var item = app.selection[i];
-            if (item.typename === "TextFrame") {
-                item.textRange.characterAttributes.textFont = font;
-                changed++;
-            } else if (item.typename === "GroupItem") {
-                changed += fdApplyToGroup(item, font);
+            /*
+             * 每个对象单独兜异常：AI 里有些对象长得像文本框但不可写
+             * （锁定、编组里的图层、隐藏对象等），以前一处失败就整批中断，
+             * 用户看到的是「点了没反应，只改了一半」。
+             */
+            try {
+                if (item.typename === "TextFrame") {
+                    item.textRange.characterAttributes.textFont = font;
+                    changed++;
+                } else if (item.typename === "GroupItem") {
+                    var r = fdApplyToGroup(item, font);
+                    changed += r.changed;
+                    failed += r.failed;
+                    if (!firstError && r.firstError) firstError = r.firstError;
+                }
+            } catch (e1) {
+                failed++;
+                if (!firstError) firstError = e1.message;
             }
         }
         if (changed === 0) {
-            return '{"ok":false,"error":"选中的不是文本对象"}';
+            return '{"ok":false,"error":"' +
+                fdJsonEscape(failed > 0 ? "选中的对象改不了：" + firstError : "选中的不是文本对象") +
+                '","failed":' + failed + '}';
         }
-        return '{"ok":true,"changed":' + changed + ',"applied":"' + fdJsonEscape(psName) + '"}';
+        return (
+            '{"ok":true,"changed":' + changed +
+            ',"failed":' + failed +
+            ',"firstError":"' + fdJsonEscape(firstError) + '"' +
+            ',"applied":"' + fdJsonEscape(psName) + '"}'
+        );
     } catch (e) {
         return '{"ok":false,"error":"' + fdJsonEscape(e.message) + '"}';
     }
 }
 
 function fdApplyToGroup(group, font) {
-    var n = 0;
-    for (var i = 0; i < group.textFrames.length; i++) {
-        group.textFrames[i].textRange.characterAttributes.textFont = font;
-        n++;
+    var changed = 0;
+    var failed = 0;
+    var firstError = "";
+    var i;
+    for (i = 0; i < group.textFrames.length; i++) {
+        try {
+            group.textFrames[i].textRange.characterAttributes.textFont = font;
+            changed++;
+        } catch (e1) {
+            failed++;
+            if (!firstError) firstError = e1.message;
+        }
     }
     for (var j = 0; j < group.groupItems.length; j++) {
-        n += fdApplyToGroup(group.groupItems[j], font);
+        try {
+            var r = fdApplyToGroup(group.groupItems[j], font);
+            changed += r.changed;
+            failed += r.failed;
+            if (!firstError && r.firstError) firstError = r.firstError;
+        } catch (e2) {
+            failed++;
+            if (!firstError) firstError = e2.message;
+        }
     }
-    return n;
+    return { changed: changed, failed: failed, firstError: firstError };
 }
 
 /** 列出当前文档用到的字体 */
@@ -243,6 +281,47 @@ function fdSelectionFonts() {
  */
 function fdStartService() {
     return '{"ok":false,"error":"请完全退出 Illustrator 后重新打开"}';
+}
+
+/*
+ * 取当前选中的文案，给面板当字体样张用。
+ *
+ * 两种情况都要认：
+ *   1) 用选择工具点中文本框 → selection[0] 是 TextFrame，取 textRange.contents
+ *   2) 双击进文本框里划选一段 → selection[0] 是 TextRange，取 contents
+ * 组、路径这些没有文字，跳过继续找下一个。
+ *
+ * 只截 40 个字符：面板要的是能放一排的短样张，整段文字传过去也是白发。
+ * 换行和多余空格压成一个空格 —— 样张是一行，带换行会把 SVG 撑成两行。
+ */
+function fdSelectionText() {
+    try {
+        var out = "";
+        var sel = app.selection;
+        if (sel && sel.length) {
+            for (var i = 0; i < sel.length; i++) {
+                var it = sel[i];
+                try {
+                    if (it.typename === "TextFrame") {
+                        out = it.textRange.contents;
+                    } else if (it.typename === "TextRange") {
+                        out = it.contents;
+                    }
+                } catch (inner) {
+                    /* 单个对象取不到就试下一个，别整条链断掉 */
+                    out = "";
+                }
+                if (out) break;
+            }
+        }
+        out = out === null || out === undefined ? "" : String(out);
+        out = out.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ");
+        out = out.replace(/^\s+|\s+$/g, "");
+        if (out.length > 40) out = out.substring(0, 40);
+        return '{"ok":true,"text":"' + fdJsonEscape(out) + '"}';
+    } catch (e) {
+        return '{"ok":false,"error":"' + fdJsonEscape(e.message) + '"}';
+    }
 }
 
 /* ================================================================== */

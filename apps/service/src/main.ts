@@ -12,7 +12,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { scanFonts } from "../../../packages/font-core/src/scan.js";
+import { scanFonts, defaultFontDirs } from "../../../packages/font-core/src/scan.js";
+import { parseFontFile } from "../../../packages/font-core/src/parse.js";
+import {
+  createScanCache,
+  loadScanCacheFile,
+  saveScanCacheFile,
+  type ScanCache,
+} from "../../../packages/font-core/src/scanCache.js";
 import { renderCached } from "../../../packages/font-core/src/preview.js";
 import { recognizeScan, isSafeRecoverPath } from "../../../packages/recover/src/pipeline.js";
 import { getOcrEngine } from "../../../packages/ocr/src/client.js";
@@ -24,15 +31,20 @@ import {
   tokenizeFamily,
 } from "../../../packages/font-core/src/family.js";
 import {
+  fontBackupDir,
   installFontFile,
   listInstalled,
+  makeRegName,
   readLedger,
+  recordSystemUninstall,
   restoreFont,
   uninstallFont,
+  uninstallFontByPath,
   userFontsDir,
 } from "../../../packages/win-font/src/installer.js";
+import { runElevatedUninstall } from "./elevate.js";
 import type { FontFace, FontIndex } from "../../../packages/font-core/src/types.js";
-import { getUpdateState, isBusy, isInstalledCopy, startUpdate } from "./updater.js";
+import { checkDownloadUrl, getUpdateState, isBusy, isInstalledCopy, startUpdate } from "./updater.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "../../..");
@@ -511,12 +523,42 @@ function buildFamilies(idx: FontIndex): FamilyGroup[] {
   return out;
 }
 
+/**
+ * 解析缓存放在内存里复用：装完字体会 invalidateIndex() 重扫，
+ * 那次重扫只需要解析新装的那一个文件，其余全部命中。
+ */
+let scanCache: ScanCache | null = null;
+
+function indexCachePath(): string {
+  /*
+   * 允许用 FONTDECK_CACHE_FILE 指到别处。
+   *
+   * 起因很具体：缓存文件在仓库 data/ 下，但有效性依赖「字体目录」。
+   * 用隔离的 LOCALAPPDATA 起测试实例时，它会把正式缓存覆盖成
+   * 「临时目录 + 一半字体」的版本，正式服务下次启动只能全量重扫。
+   */
+  return process.env.FONTDECK_CACHE_FILE || path.join(ROOT, "data", "font-cache.json");
+}
+
 function loadIndex(): FontIndex {
   if (index) return index;
-  process.stdout.write("扫描字体...");
   const t0 = Date.now();
-  index = scanFonts();
-  process.stdout.write(` ${index.stats.parsedFaces} face / ${Date.now() - t0}ms\n`);
+  const dirs = defaultFontDirs();
+  if (!scanCache) {
+    scanCache = loadScanCacheFile(indexCachePath(), dirs) ?? createScanCache();
+  }
+
+  process.stdout.write("扫描字体...");
+  index = scanFonts({ cache: scanCache });
+  const cost = Date.now() - t0;
+
+  /* 没有新解析、也没剪枝就不用重写 520KB 的缓存文件 */
+  if (scanCache.dirty) saveScanCacheFile(indexCachePath(), dirs, scanCache);
+
+  process.stdout.write(
+    ` ${index.stats.parsedFaces} face / ${cost}ms` +
+      `（命中 ${scanCache.hits} 文件 / 解析 ${scanCache.misses}）${scanCache.dirty ? "" : " · 缓存无需重写"}\n`
+  );
 
   faceById = new Map(index.faces.map((f) => [f.id, f]));
 
@@ -736,6 +778,29 @@ function similarFor(f: FontFace, limit: number) {
 }
 
 function slimFamily(g: FamilyGroup) {
+  /*
+   * 用户级文件清单：卸载前必须让用户看见「到底要删哪个文件」。
+   *
+   * 这一条是踩出来的：华文宋体这个家族里混着一份用户级副本（华文宋体.ttf）
+   * 和一份系统级正本（STSONG.TTF）。卡片上挂的是「系统」角标，点卸载却会把
+   * 用户那份整个移走。不把文件名摆到确认层里，用户根本不知道自己同意了什么。
+   */
+  const userFiles = Array.from(
+    new Set(
+      g.faces
+        .filter((f) => f.scope === "user")
+        .map((f) => f.filePath.split(/[\\/]/).pop() || f.filePath)
+    )
+  );
+
+  const systemFiles = Array.from(
+    new Set(
+      g.faces
+        .filter((f) => f.scope === "system")
+        .map((f) => f.filePath.split(/[\\/]/).pop() || f.filePath)
+    )
+  );
+
   return {
     key: g.key,
     id: g.rep.id,
@@ -753,7 +818,75 @@ function slimFamily(g: FamilyGroup) {
     fileSize: g.rep.fileSize,
     hasDuplicate: g.faces.some((f) => !!f.duplicateOf),
     hasFileDup: g.faces.some((f) => dupByHash.has(f.id)),
+    userFiles,
+    userFaceCount: g.faces.filter((f) => f.scope === "user").length,
+    systemFiles,
+    systemFaceCount: g.faces.filter((f) => f.scope === "system").length,
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* 系统字体卸载（提权）                                                  */
+/* ------------------------------------------------------------------ */
+
+/** 路径是不是落在 C:\Windows\Fonts 里 */
+function isSystemFontPath(p: string): boolean {
+  try {
+    const winFonts = path.resolve(
+      process.env.WINDIR ?? "C:\\Windows",
+      "Fonts"
+    );
+    return path
+      .resolve(p)
+      .toLowerCase()
+      .startsWith(winFonts.toLowerCase() + path.sep);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 提权删一批系统字体，成功的补进台账。
+ *
+ * 一次调用只弹一次 UAC —— 整族卸载时七八个文件逐个弹窗，用户会疯。
+ */
+async function uninstallSystemFonts(
+  paths: string[],
+  knownFaces: FontFace[]
+): Promise<{ ok: boolean; error?: string; files: Array<{ path: string; ok: boolean; error?: string; backupPath?: string }> }> {
+  const elev = await runElevatedUninstall({
+    fontPaths: paths,
+    backupDir: fontBackupDir(),
+  });
+
+  for (const f of elev.files) {
+    if (!f.ok || !f.backupPath) continue;
+    const faces = knownFaces
+      .filter((x) => x.filePath.toLowerCase() === f.path.toLowerCase())
+      .map((x) => ({
+        postScriptName: x.postScriptName,
+        family: x.family,
+        subfamily: x.subfamily,
+        regName: makeRegName(x.family, x.subfamily),
+      }));
+    let size = 0;
+    try {
+      size = fs.statSync(f.backupPath).size;
+    } catch {
+      /* 备份读不到体积就记 0，不影响卸载结论 */
+    }
+    const rec = recordSystemUninstall({
+      filePath: f.path,
+      backupPath: f.backupPath,
+      faces,
+      fileSize: size,
+    });
+    if (!rec.ok && rec.warning) {
+      elev.error = elev.error ? `${elev.error}；${rec.warning}` : rec.warning;
+    }
+  }
+
+  return elev;
 }
 
 /* ------------------------------------------------------------------ */
@@ -833,6 +966,22 @@ function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer> {
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+/*
+ * 字体装卸载互斥。
+ *
+ * install / uninstall / restore 三步都是「读台账 → 改系统 → 写台账」。
+ * 两个请求交错跑就可能一边卸载一边安装、或者各自读到同一份台账再各写一次，
+ * 结果是注册表、字体文件、台账三者对不上（最难修的那类状态）。
+ * 这里排成一条链，前一个跑完再跑下一个。
+ */
+let fontOpChain: Promise<unknown> = Promise.resolve();
+
+function withFontLock<T>(fn: () => T | Promise<T>): Promise<T> {
+  const run = fontOpChain.then(fn, fn);
+  fontOpChain = run.catch(() => undefined);
+  return run;
 }
 
 function invalidateIndex() {
@@ -1072,6 +1221,91 @@ async function probeSplitSegments(
   }
 }
 
+/**
+ * 安装前检查：只解析字体文件，不写字体目录、不写注册表。
+ *
+ * 面板把文件拖进来以后先调这个，把「这个文件里到底是哪几款字体、会不会
+ * 撞上已有字体」摆出来给用户看一眼，确认了再真装 —— 之前是拖进来直接装，
+ * 装完才知道重名被拒，或者装了一堆自己没想要的字重。
+ */
+function inspectFontFile(filePath: string, displayName?: string) {
+  const name = displayName || (filePath ? path.basename(filePath) : "");
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { ok: false, fileName: name, error: "文件不存在" };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch (e: any) {
+    return { ok: false, fileName: name, error: `读不到文件：${e?.message ?? e}` };
+  }
+  if (!stat.isFile()) return { ok: false, fileName: name, error: "不是文件" };
+
+  const ext = path.extname(filePath).toLowerCase();
+  // 和 installFontFile 的白名单保持一致，免得预览通过、安装被拒
+  if (![".ttf", ".otf", ".ttc", ".otc"].includes(ext)) {
+    return {
+      ok: false,
+      fileName: name,
+      fileSize: stat.size,
+      error: `不支持的格式 ${ext || "（无扩展名）"}（仅支持 .ttf .otf .ttc .otc）`,
+    };
+  }
+
+  const parsed = parseFontFile(filePath, "user");
+  if (parsed.error || parsed.faces.length === 0) {
+    /* fontkit 的原文是 "Error: Unknown font format" 这种，直接摆给用户看没意义；
+       常见原因就那几种，翻成人话，原始信息留在 detail 里方便排查 */
+    const raw = String(parsed.error ?? "");
+    /*
+     * fontkit 对「看起来像字体、其实结构是坏的」文件会抛 TypeError
+     * （例如 Cannot read properties of null (reading 'typeList')），
+     * 这跟 "Unknown font format" 是同一类问题，都该归到「文件无效」。
+     */
+    const friendly = /unknown font format|invalid|eof|end of file|typeerror|cannot read propert/i.test(
+      raw
+    )
+      ? "不是有效的字体文件（可能损坏、被截断，或者后缀和实际格式不符）"
+      : "读不出字体信息";
+    return {
+      ok: false,
+      fileName: name,
+      fileSize: stat.size,
+      error: friendly,
+      detail: raw,
+    };
+  }
+
+  const existing = new Set(readFontRegistry().map((e) => e.regName));
+  const faces = parsed.faces.map((f) => {
+    const regName = makeRegName(f.family, f.subfamily);
+    return {
+      family: f.family,
+      familyZh: f.familyZh ?? "",
+      subfamily: f.subfamily,
+      postScriptName: f.postScriptName,
+      category: f.category,
+      weightClass: f.weightClass,
+      isItalic: f.isItalic,
+      hasCJK: f.hasCJK,
+      glyphCount: f.glyphCount,
+      isVariable: f.isVariable,
+      regName,
+      conflict: existing.has(regName),
+    };
+  });
+
+  return {
+    ok: true,
+    fileName: name,
+    fileSize: stat.size,
+    format: ext.replace(".", ""),
+    faces,
+    conflicts: faces.filter((f) => f.conflict).map((f) => f.regName),
+  };
+}
+
 async function handlePost(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -1105,17 +1339,24 @@ async function handlePost(
       const body = JSON.parse(raw.toString("utf-8") || "{}");
       const version = String(body.version ?? "").trim();
       const downloadUrl = String(body.url ?? "").trim();
+      const sha256 = String(body.sha256 ?? "").trim().toLowerCase();
 
       if (!/^\d+\.\d+\.\d+$/.test(version)) {
         json(res, { ok: false, error: "版本号不合法" }, 400);
         return;
       }
-      if (!/^https:\/\//i.test(downloadUrl)) {
-        json(res, { ok: false, error: "下载地址必须是 https" }, 400);
+      if (sha256 && !/^[0-9a-f]{64}$/.test(sha256)) {
+        json(res, { ok: false, error: "sha256 格式不合法" }, 400);
         return;
       }
 
-      const st = startUpdate(version, downloadUrl);
+      const verdict = checkDownloadUrl(downloadUrl);
+      if (!verdict.ok) {
+        json(res, { ok: false, error: verdict.error }, 400);
+        return;
+      }
+
+      const st = startUpdate(version, downloadUrl, sha256 || undefined);
       json(res, { ok: true, state: st });
       return;
     }
@@ -1813,6 +2054,34 @@ async function handlePost(
     }
 
     /*
+     * 客户端诊断日志（追加写 data/client.log）。
+     *
+     * 为什么要这条：CEP 面板里看不了 console，AI 侧的每次调用结果
+     * （尤其是「应用到选中的文字」失败时 JSX 到底回了什么）没有任何地方
+     * 留下来，只能靠用户复述两秒后就被重置的按钮文字。落一行 JSON 便宜得多。
+     */
+    if (url.pathname === "/api/debug/log") {
+      const raw = await readBody(req, 256 * 1024);
+      const body = JSON.parse(raw.toString("utf-8") || "{}");
+      const file = path.join(ROOT, "data", "client.log");
+      const line = JSON.stringify({ at: new Date().toISOString(), ...body });
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        /* 超过 1MB 就轮转一份，别让它无限长 */
+        try {
+          const st = fs.statSync(file);
+          if (st.size > 1024 * 1024) fs.renameSync(file, file + ".1");
+        } catch {
+          /* 文件还不存在 */
+        }
+        fs.appendFileSync(file, line + "\n", "utf-8");
+      } catch {
+        /* 诊断日志写不了不影响功能 */
+      }
+      return json(res, { ok: true });
+    }
+
+    /*
      * 诊断日志：用户在面板里勾选问题类型后一键生成。
      * 同时落一份完整 JSON（排查用）和一份可直接复制的纯文本。
      */
@@ -1851,15 +2120,57 @@ async function handlePost(
       return;
     }
 
+    /* 安装预览（浏览器拖拽：上传二进制，只解析不安装） */
+    if (url.pathname === "/api/inspect-raw") {
+      const buf = await readBody(req, 200 * 1024 * 1024);
+      if (buf.length === 0) return json(res, { ok: false, error: "空文件" }, 400);
+
+      const rawName = req.headers["x-filename"];
+      let fileName = "uploaded-font.ttf";
+      if (typeof rawName === "string" && rawName) {
+        try {
+          fileName = path.basename(decodeURIComponent(rawName));
+        } catch {
+          fileName = path.basename(rawName);
+        }
+      }
+
+      const tmpDir = path.join(ROOT, "data", "uploads");
+      fs.mkdirSync(tmpDir, { recursive: true });
+      const tmpPath = path.join(
+        tmpDir,
+        `probe_${Date.now()}_${fileName.replace(/[\\/:*?"<>|]/g, "_")}`
+      );
+      fs.writeFileSync(tmpPath, buf);
+      try {
+        return json(res, inspectFontFile(tmpPath, fileName));
+      } finally {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    /* 安装预览（CEP 文件对话框：本地路径） */
+    if (url.pathname === "/api/inspect") {
+      const raw = await readBody(req, 64 * 1024);
+      const body = JSON.parse(raw.toString("utf-8") || "{}");
+      return json(res, inspectFontFile(String(body.path ?? "")));
+    }
+
     /* 安装（本地路径，CEP 面板的文件对话框走这条） */
     if (url.pathname === "/api/install") {
       const raw = await readBody(req, 1024 * 1024);
       const body = JSON.parse(raw.toString("utf-8") || "{}");
 
-      const existing = new Set(readFontRegistry().map((e) => e.regName));
-      const result = installFontFile(String(body.path ?? ""), {
-        existingRegNames: existing,
-        overwrite: !!body.overwrite,
+      const result = await withFontLock(() => {
+        const existing = new Set(readFontRegistry().map((e) => e.regName));
+        return installFontFile(String(body.path ?? ""), {
+          existingRegNames: existing,
+          overwrite: !!body.overwrite,
+        });
       });
 
       if (result.ok) invalidateIndex();
@@ -1890,7 +2201,9 @@ async function handlePost(
       fs.writeFileSync(tmpPath, buf);
 
       const existing = new Set(readFontRegistry().map((e) => e.regName));
-      const result = installFontFile(tmpPath, { existingRegNames: existing });
+      const result = await withFontLock(() =>
+        installFontFile(tmpPath, { existingRegNames: existing })
+      );
 
       try {
         fs.unlinkSync(tmpPath);
@@ -1902,12 +2215,100 @@ async function handlePost(
       return json(res, result, result.ok ? 200 : 400);
     }
 
-    /* 卸载 */
+    /* 卸载：给 id 走台账，给 path 走文件，给 family 整族卸（用户自己装的也能卸） */
     if (url.pathname === "/api/uninstall") {
       const raw = await readBody(req, 64 * 1024);
       const body = JSON.parse(raw.toString("utf-8") || "{}");
-      const result = uninstallFont(String(body.id ?? ""));
+
+      /* --- 整个家族：卡片上的 × 走这条 --- */
+      if (typeof body.family === "string" && body.family) {
+        loadIndex();
+        const group = families.find((g) => g.key === body.family);
+        if (!group) return json(res, { ok: false, error: "没有这个字体家族" }, 400);
+
+        const userFaces = group.faces.filter((f) => f.scope === "user");
+        const sysFaces = group.faces.filter((f) => f.scope === "system");
+
+        const done: string[] = [];
+        const failed: Array<{ file: string; error: string }> = [];
+
+        /* 用户级：普通权限就能删 */
+        const userPaths = Array.from(new Set(userFaces.map((f) => f.filePath)));
+        for (const p of userPaths) {
+          const r = await withFontLock(() => uninstallFontByPath(p));
+          if (r.ok) done.push(p);
+          else failed.push({ file: p.split(/[\\/]/).pop() || p, error: r.error || "未知原因" });
+        }
+
+        /* 系统级：一次性提权批量删，只弹一次 UAC */
+        const sysPaths = Array.from(new Set(sysFaces.map((f) => f.filePath)));
+        if (sysPaths.length) {
+          const elev = await uninstallSystemFonts(sysPaths, group.faces);
+          for (const f of elev.files) {
+            const name = f.path.split(/[\\/]/).pop() || f.path;
+            if (f.ok) done.push(f.path);
+            else failed.push({ file: name, error: f.error || "未知原因" });
+          }
+          if (!elev.ok && elev.error && elev.files.length === 0) {
+            failed.push({ file: `${sysPaths.length} 个系统字体`, error: elev.error });
+          }
+        }
+
+        if (done.length) invalidateIndex();
+
+        /* 失败原因落进 service.log：面板 toast 一闪而过，事后只剩状态码就查不动了 */
+        if (failed.length) {
+          console.log(
+            `[uninstall] family=${body.family} 成功 ${done.length} 个，失败 ${failed.length} 个：` +
+              failed.map((f) => `${f.file}（${f.error}）`).join("；")
+          );
+        }
+
+        return json(res, {
+          ok: failed.length === 0,
+          done: done.map((p) => p.split(/[\\/]/).pop()),
+          failed,
+          skipped: 0,
+          error: failed.length
+            ? `${done.length} 个成功，${failed.length} 个失败：` +
+              failed.map((f) => `${f.file}（${f.error}）`).join("；")
+            : undefined,
+        }, failed.length === 0 ? 200 : 400);
+      }
+
+      /* --- 单条：给 id 优先，其次给 path --- */
+      const byPath = typeof body.path === "string" && body.path.trim();
+      if (!byPath) {
+        const result = await withFontLock(() => uninstallFont(String(body.id ?? "")));
+        if (result.ok) invalidateIndex();
+        else console.log(`[uninstall] id=${body.id} 失败：${result.error ?? "未知原因"}`);
+        return json(res, result, result.ok ? 200 : 400);
+      }
+
+      const targetPath = String(body.path);
+      if (isSystemFontPath(targetPath)) {
+        loadIndex();
+        const faces = (index?.faces ?? []).filter(
+          (f) => f.filePath.toLowerCase() === path.resolve(targetPath).toLowerCase()
+        );
+        const elev = await uninstallSystemFonts([targetPath], faces);
+        if (elev.ok) invalidateIndex();
+        else {
+          const detail = elev.files
+            .filter((f) => !f.ok)
+            .map((f) => `${f.path}（${f.error || "未知原因"}）`)
+            .join("；");
+          console.log(
+            `[uninstall] 系统字体 ${targetPath} 失败：` +
+              `${elev.error || "未知原因"}${detail ? ` | ${detail}` : ""}`
+          );
+        }
+        return json(res, { ...elev, error: elev.error }, elev.ok ? 200 : 400);
+      }
+
+      const result = await withFontLock(() => uninstallFontByPath(targetPath));
       if (result.ok) invalidateIndex();
+      else console.log(`[uninstall] ${targetPath} 失败：${result.error ?? "未知原因"}`);
       return json(res, result, result.ok ? 200 : 400);
     }
 
@@ -1915,7 +2316,11 @@ async function handlePost(
     if (url.pathname === "/api/restore") {
       const raw = await readBody(req, 64 * 1024);
       const body = JSON.parse(raw.toString("utf-8") || "{}");
-      const result = restoreFont(String(body.id ?? ""));
+      const result = await withFontLock(() => {
+        /* 还原也要查重：同名字体可能已经被重新装过 */
+        const existing = new Set(readFontRegistry().map((e) => e.regName));
+        return restoreFont(String(body.id ?? ""), { existingRegNames: existing });
+      });
       if (result.ok) invalidateIndex();
       return json(res, result, result.ok ? 200 : 400);
     }
@@ -1938,13 +2343,78 @@ let lastActivity = Date.now();
 /*
  * 跨域来源白名单。
  *
- * CEP 面板是 file:// 加载的，浏览器给的 Origin 就是字符串 "null"，必须放行；
- * curl / python / launcher 探活不带 Origin，也放行。其余一律拒绝。
+ * 面板真正跑 UI 的是 iframe，地址就是 http://127.0.0.1:<port>，与服务同源 ——
+ * 浏览器对同源请求根本不发 preflight。所以这里可以收得很紧：
+ *
+ *   - 不带 Origin：curl / launcher / 原生客户端探活，放行（浏览器一定会带）
+ *   - 本端口同源：放行
+ *   - 其余一律拒绝：跨站页面、sandbox iframe 的 "null"、别的本地端口
+ *
+ * 以前的版本放行了 "null"（早期面板直接以 file:// 加载），也放行了任意
+ * 127.0.0.1:*。前者等于给 sandbox iframe 开口子，后者等于本机任何网页
+ * 都能调 —— 两个都收掉了。真正的写操作闸门在 writeOriginAllowed()。
  */
+let activePort = 0;
+
+/*
+ * 接口访问日志（追加写 data/api.log，2MB 轮转一份）。
+ *
+ * 为什么要这条：面板出错时只有两种可能——请求根本没发出去（CEP 那一侧
+ * fetch 失败），或者发到了但服务端回了什么。以前这两种情况在本地都查不到，
+ * 只能靠用户复述一句两秒后就被覆盖的提示。有了这行，谁的问题一眼就分得清。
+ *
+ * 只记 /api/，静态资源不记（列表滚动一次就是十几个请求，纯噪音）。
+ */
+function logApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+  if (!url.pathname.startsWith("/api/")) return;
+  const t0 = Date.now();
+  const write = (note: string) => {
+    const line =
+      `${new Date().toISOString()} ${req.method} ${url.pathname} ${res.statusCode} ` +
+      `${Date.now() - t0}ms origin=${String(req.headers.origin ?? "-")} ` +
+      `ct=${String(req.headers["content-type"] ?? "-").split(";")[0]}` +
+      (note ? ` ${note}` : "");
+    try {
+      const file = path.join(ROOT, "data", "api.log");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      try {
+        if (fs.statSync(file).size > 2 * 1024 * 1024) fs.renameSync(file, file + ".1");
+      } catch {
+        /* 首次写，文件还不存在 */
+      }
+      fs.appendFileSync(file, line + "\n", "utf-8");
+    } catch {
+      /* 日志写不了不影响功能 */
+    }
+  };
+  res.on("finish", () => write(""));
+  /* 对端中途断开时 finish 不会触发，但这种情况恰恰最需要留痕 */
+  res.on("close", () => {
+    if (!res.writableFinished) write("aborted");
+  });
+}
+
+function isSelfOrigin(origin: string): boolean {
+  const port = activePort || PREFERRED_PORT;
+  return new RegExp(`^http://(127\\.0\\.0\\.1|localhost):${port}$`, "i").test(origin);
+}
+
 function originAllowed(origin: string): boolean {
   if (!origin) return true;
-  if (origin === "null") return true;
-  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
+  return isSelfOrigin(origin);
+}
+
+/**
+ * 写操作的来源校验。
+ *
+ * 浏览器对 POST 一定会带 Origin，页面自己也改不了这个头。所以「Origin 必须是
+ * 本端口」就足够挡住 CSRF：恶意网页（Origin 是它的域名）、sandbox iframe
+ * （Origin: null）、别的本地端口上的页面，全部进不来。
+ */
+function writeOriginAllowed(req: http.IncomingMessage): boolean {
+  const origin = String(req.headers.origin ?? "");
+  if (!origin) return true;
+  return isSelfOrigin(origin);
 }
 
 /*
@@ -1963,6 +2433,7 @@ const ALLOWED_POST_TYPES = ["application/json", "application/octet-stream"];
 function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   lastActivity = Date.now();
   const url = new URL(req.url ?? "/", `http://${HOST}:${PREFERRED_PORT}`);
+  logApi(req, res, url);
 
   if (req.method === "OPTIONS") {
     if (!originAllowed(String(req.headers.origin ?? ""))) {
@@ -1983,6 +2454,11 @@ function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const host = (req.headers.host ?? "").split(":")[0];
     if (host !== "127.0.0.1" && host !== "localhost") {
       json(res, { error: "forbidden host" }, 403);
+      return;
+    }
+    if (!writeOriginAllowed(req)) {
+      /* 不改状态就返回，别让请求体白读 */
+      json(res, { ok: false, error: "forbidden origin" }, 403);
       return;
     }
     const ctype = String(req.headers["content-type"] ?? "")
@@ -2191,6 +2667,21 @@ function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       .map((id) => faceById.get(id))
       .filter((x): x is FontFace => !!x);
 
+    /*
+     * 同一个文件里还装着哪些字重。
+     *
+     * 字体文件是物理单位：.ttc / .otc 一个文件里能塞十几个 face
+     * （这台机器上 h-avenir-2.ttc 装了 12 个）。卸这个文件 = 这一组全没，
+     * 但界面上用户点的只是「Bold」那一个，不说清楚就是坑。
+     */
+    const fileFaces = (index?.faces ?? [])
+      .filter((x) => x.filePath.toLowerCase() === f.filePath.toLowerCase())
+      .map((x) => ({
+        id: x.id,
+        subfamily: x.subfamily || x.postScriptName,
+        isSelf: x.id === f.id,
+      }));
+
     return json(res, {
       ...f,
       familyKey,
@@ -2198,6 +2689,8 @@ function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       siblings: group ? group.faces.map((x) => slimSibling(x, group)) : [slim(f)],
       similar: similarFor(f, 6),
       fileDupes: partners.map(slimWithPath),
+      fileFaces,
+      fileFaceCount: fileFaces.length,
     });
   }
 
@@ -2285,6 +2778,8 @@ function listen(port: number, attempt = 0): void {
   });
 
   server.listen(port, HOST, () => {
+    /* Origin 校验要跟实际端口对齐（测试时会用别的端口起实例） */
+    activePort = port;
     const idx = loadIndex();
 
     /* 空闲检查：没人用就自己退，面板下次打开会自动拉起 */

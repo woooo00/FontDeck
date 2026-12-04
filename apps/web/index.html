@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FontDeck · 字体库</title>
-<link rel="stylesheet" href="style.css?v=65">
+<link rel="stylesheet" href="style.css?v=74">
 </head>
 <body>
 
@@ -40,6 +40,13 @@
       <button class="chip" data-key="cat" data-val="script">手写</button>
     </div>
   </nav>
+
+  <!-- 样张跟随选区时露出来：告诉用户列表为什么变了，以及怎么改回去 -->
+  <div id="sampleBar" class="sample-bar" hidden>
+    <span class="sample-bar-label">样张</span>
+    <span id="sampleBarText" class="sample-bar-text"></span>
+    <button id="sampleBarClear" class="sample-bar-clear" type="button" title="恢复默认样张">×</button>
+  </div>
 
   <!-- 常用字体：前 4 个常显，其余收在托盘里 -->
   <section id="fav" class="fav" hidden>
@@ -151,11 +158,33 @@
   </div>
 </div>
 
-<script src="app.js?v=55"></script>
-<script src="update.js?v=5"></script>
+<!-- 安装预览：拖入/选中文件后先列出解析结果，确认再装。
+     必须放在脚本之前 —— app.js 在 IIFE 顶层就取这些节点，晚于脚本声明会拿到 null。 -->
+<div class="ins-mask" id="insMask" hidden>
+  <div class="ins-card" role="dialog" aria-modal="true" aria-labelledby="insTitle">
+    <div class="ins-head">
+      <div class="ins-title" id="insTitle">安装字体</div>
+      <div class="ins-sub" id="insSub"></div>
+    </div>
+    <div class="ins-list" id="insList"></div>
+    <div class="ins-progress" id="insProgress" hidden>
+      <div class="ins-track"><div class="ins-bar" id="insBar"></div></div>
+    </div>
+    <div class="ins-foot">
+      <button class="btn" id="insCancel" type="button">取消</button>
+      <button class="btn primary" id="insGo" type="button" disabled>安装</button>
+    </div>
+  </div>
+</div>
 
+<!-- 拖拽提示与 toast 也要在脚本之前：app.js 顶层就取这两个节点，
+     晚于脚本声明会拿到 null —— 之前所有 toast() 调用都在这里静默抛错，
+     安装失败、卸载结果这些提示一次都没弹出来过。 -->
 <div id="dropHint" class="drop-hint"><span>松开即可安装字体</span></div>
 <div id="toast" class="toast"></div>
+
+<script src="app.js?v=73"></script>
+<script src="update.js?v=6"></script>
 
 
 </body>

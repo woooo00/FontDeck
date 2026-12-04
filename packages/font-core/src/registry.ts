@@ -85,16 +85,20 @@ function readHive(hive: "HKCU" | "HKLM"): RegistryFontEntry[] {
 
   const NAME_CHARS = 1024;
   const DATA_BYTES = 8192;
-  const nameBuf = Buffer.alloc(NAME_CHARS * 2);
-  const dataBuf = Buffer.alloc(DATA_BYTES);
+  /* 上限：真遇到超长值也不能无限吃内存 */
+  const NAME_CHARS_MAX = 16 * 1024;
+  const DATA_BYTES_MAX = 1024 * 1024;
+
+  let nameBuf = Buffer.alloc(NAME_CHARS * 2);
+  let dataBuf = Buffer.alloc(DATA_BYTES);
   const nameLen = [NAME_CHARS];
   const dataLen = [DATA_BYTES];
   const typeOut = [0];
 
   try {
     for (let i = 0; ; i++) {
-      nameLen[0] = NAME_CHARS;
-      dataLen[0] = DATA_BYTES;
+      nameLen[0] = Math.floor(nameBuf.length / 2);
+      dataLen[0] = dataBuf.length;
 
       const rc = RegEnumValueW(
         hKey,
@@ -108,7 +112,35 @@ function readHive(hive: "HKCU" | "HKLM"): RegistryFontEntry[] {
       );
 
       if (rc === ERROR_NO_MORE_ITEMS) break;
-      if (rc === ERROR_MORE_DATA) continue; // 值太大，跳过
+
+      if (rc === ERROR_MORE_DATA) {
+        /*
+         * 值太长塞不进缓冲区。Windows 会把需要的长度写回 nameLen / dataLen，
+         * 照着扩容再枚举同一个索引即可 —— 以前这里是直接 continue，
+         * 结果是这个字体被静默跳过（面板里就「少了一个已装字体」）。
+         */
+        const needName = nameLen[0];
+        const needData = dataLen[0];
+        let grew = false;
+
+        if (needName * 2 > nameBuf.length && needName <= NAME_CHARS_MAX) {
+          nameBuf = Buffer.alloc(needName * 2);
+          grew = true;
+        }
+        if (needData > dataBuf.length && needData <= DATA_BYTES_MAX) {
+          dataBuf = Buffer.alloc(needData);
+          grew = true;
+        }
+
+        if (grew) {
+          i--; // 同一个索引重来
+          continue;
+        }
+        /* 超过上限，或者系统没回报所需长度：只能跳过，但留个痕 */
+        console.warn(`[registry] ${hive} 第 ${i} 个字体值过大，已跳过`);
+        continue;
+      }
+
       if (rc !== ERROR_SUCCESS) break;
 
       const chars = nameLen[0];

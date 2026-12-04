@@ -1283,6 +1283,164 @@ body[data-pane="recover"] .tabs {
   border-color: rgba(255, 255, 255, 0.16);
 }
 
+/* ---------------- 安装预览 ----------------
+   贴在底部的玻璃卡片：列出每个文件解析出的家族/字重/体积，
+   用户确认后才真装。逐条状态用颜色区分，不做图标（CEP 里 SVG 图标
+   和字重混排容易糊，颜色 + 文案更稳）。 */
+.ins-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(22, 22, 44, 0.18);
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.ins-mask[hidden] { display: none; }
+.ins-mask.is-on { opacity: 1; }
+
+.ins-card {
+  width: 100%;
+  max-width: 520px;
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  background: rgba(255, 255, 255, 0.94);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
+  border: 1px solid var(--glass-line);
+  border-radius: var(--r-lg);
+  box-shadow: var(--inset-hi), var(--lift-3);
+  transform: translateY(12px) scale(0.99);
+  transition: transform 0.2s ease;
+}
+
+.ins-mask.is-on .ins-card { transform: none; }
+
+.ins-head { padding: 14px 16px 10px; }
+
+.ins-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ins-sub {
+  margin-top: 3px;
+  min-height: 15px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.ins-list {
+  overflow: auto;
+  padding: 0 16px 4px;
+}
+
+.ins-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--glass-line-2);
+  border-radius: var(--r-md);
+  background: rgba(255, 255, 255, 0.6);
+}
+
+.ins-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.ins-name {
+  font-size: 12.5px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ins-meta {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ins-state {
+  flex: 0 0 auto;
+  max-width: 46%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* 文字可以省略，但「重试」按钮必须一直露在外面 */
+.ins-state-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ins-row.is-ready .ins-state { color: var(--accent); }
+.ins-row.is-done .ins-state { color: #1f7a4d; }
+.ins-row.is-installing { border-color: rgba(79, 70, 229, 0.35); }
+.ins-row.is-installing .ins-state { color: var(--accent); }
+.ins-row.is-failed .ins-state,
+.ins-row.is-conflict .ins-state { color: var(--warn); }
+
+/* 失败行就地重试：只占状态列右边一点，不改变行高 */
+.ins-retry {
+  margin-left: 8px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-family: inherit;
+  color: var(--accent);
+  background: rgba(79, 70, 229, 0.08);
+  border: 1px solid rgba(79, 70, 229, 0.25);
+  border-radius: 5px;
+  cursor: pointer;
+  vertical-align: baseline;
+}
+.ins-retry:hover { background: rgba(79, 70, 229, 0.16); }
+
+.ins-progress { padding: 4px 16px 0; }
+.ins-progress[hidden] { display: none; }
+
+.ins-track {
+  height: 5px;
+  border-radius: var(--r-pill);
+  background: rgba(22, 22, 44, 0.09);
+  box-shadow: inset 0 1px 1px rgba(22, 22, 44, 0.06);
+  overflow: hidden;
+}
+
+.ins-bar {
+  height: 100%;
+  width: 0;
+  border-radius: var(--r-pill);
+  background: linear-gradient(90deg, var(--accent), #8a7bff, var(--accent));
+  background-size: 200% 100%;
+  animation: rec-progress-flow 1.3s linear infinite;
+  transition: width 0.3s ease;
+}
+
+.ins-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px 14px;
+}
+
 #search:focus {
   border-color: rgba(79, 70, 229, 0.55);
   background: rgba(255, 255, 255, 0.95);
@@ -1318,6 +1476,56 @@ body[data-pane="recover"] .tabs {
 
 /* 早先用「滚动时把圆角收成直角」来避免漏内容，现在改由 ::after 垫实
    （见 .topbar::after），圆角可以一直保持圆的，不再随滚动闪动。 */
+
+/* 样张来源提示：只有在跟随 Illustrator 选区时才出现 */
+.sample-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 8px 18px 0;
+  padding: 5px 8px 5px 10px;
+  border: 1px solid rgba(79, 70, 229, 0.18);
+  border-radius: var(--r-md);
+  background: rgba(79, 70, 229, 0.06);
+}
+
+.sample-bar[hidden] { display: none; }
+
+.sample-bar-label {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+  opacity: 0.75;
+}
+
+.sample-bar-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sample-bar-clear {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(79, 70, 229, 0.1);
+  color: var(--accent);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.sample-bar-clear:hover { background: rgba(79, 70, 229, 0.2); }
 
 .filter-group {
   display: flex;
@@ -1604,9 +1812,13 @@ body[data-pane="recover"] .tabs {
 /* slot 固定 58px 占位，卡片绝对定位在里面只改自己的高度：
    悬停长高时相邻行纹丝不动，所以展开/收起全程不重排、不闪。
    高度由 JS 写成 px 再过渡（CSS 的 100% 与 px 之间不插值）。 */
+/* slot 固定 74px 占位，卡片绝对定位在里面只改自己的高度：
+   悬停长高时相邻行纹丝不动，所以展开/收起全程不重排、不闪。
+   高度由 JS 写成 px 再过渡（CSS 的 100% 与 px 之间不插值）。
+   74 = 上下内边距 15 + 样张 30 + 间隙 6 + 名字行 17 + 余量 6 */
 .slot {
   position: relative;
-  height: 58px;
+  height: 74px;
 }
 
 .card {
@@ -1671,6 +1883,134 @@ body[data-pane="recover"] .tabs {
   z-index: 17;
 }
 
+/* ---------- 卡片上的卸载入口 ----------
+   默认隐身，悬停才浮出来。一屏十六张卡如果每张都挂个 ×，看着像排查故障。
+   位置压在右上角样张的留白上，不占地也不挡字。 */
+.card-del {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: 3;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.84);
+  color: #9a9aa4;
+  font-size: 13px;
+  line-height: 1;
+  font-family: inherit;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, background-color 0.12s ease,
+    color 0.12s ease, width 0.14s ease, padding 0.14s ease;
+}
+
+.card:hover .card-del {
+  opacity: 1;
+}
+
+.card-del:hover {
+  background: #fff;
+  color: #d64545;
+}
+
+/* 第一次点变成红色实底的「确认卸载」，宽度自己撑开 */
+.card-del.is-armed {
+  width: auto;
+  padding: 0 7px;
+  background: #e5484d;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 1;
+}
+
+/* ---------- 卸载确认层 ----------
+   铺满整张卡。要写清楚「删哪个文件」——家族里可能混着系统级正本和
+   用户级副本，只写「卸载这个字体」，用户不知道自己同意了什么。 */
+.card-ask {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-lg);
+  /* 确认态会撑高盖住下一张卡，底色得够实，不然下面的字样透上来像重影 */
+  background: rgba(255, 251, 251, 0.985);
+  -webkit-backdrop-filter: blur(10px) saturate(160%);
+  backdrop-filter: blur(10px) saturate(160%);
+  box-shadow: inset 0 0 0 1px rgba(229, 72, 77, 0.28);
+  text-align: center;
+  cursor: default;
+}
+
+.card.is-ask .card-ask {
+  display: flex;
+}
+
+/* 确认态必须撑到展开高度：字数多的时候（一个家族可能三四个文件，
+   系统字体还要多一段风险提示）74px 根本放不下。不能指望用户刚好悬停着，
+   鼠标从 × 上挪开的瞬间卡片会缩回去，字就被裁了。 */
+.card.is-ask {
+  height: 186px;
+  z-index: 20;
+  cursor: default;
+}
+
+.card-ask-text {
+  font-size: 11px;
+  line-height: 1.45;
+  color: #7a2b2e;
+  word-break: break-all;
+  /* 文本里带换行分段（文件名一段、风险提示一段） */
+  white-space: pre-line;
+  max-height: 120px;
+  overflow: auto;
+}
+
+.card-ask-row {
+  display: flex;
+  gap: 8px;
+}
+
+.card-ask-go,
+.card-ask-no {
+  padding: 4px 14px;
+  border-radius: 999px;
+  border: 0;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.card-ask-go {
+  background: #e5484d;
+  color: #fff;
+  font-weight: 600;
+}
+
+.card-ask-go:hover {
+  background: #d13b40;
+}
+
+.card-ask-no {
+  background: rgba(120, 112, 140, 0.12);
+  color: #5c5c66;
+}
+
+.card-ask-no:hover {
+  background: rgba(120, 112, 140, 0.2);
+}
+
 /* 展开才露出来的放大字样 + 文件信息 */
 .card-more {
   margin-top: 7px;
@@ -1689,14 +2029,14 @@ body[data-pane="recover"] .tabs {
 }
 
 .more-sample {
-  height: 34px;
+  height: 44px;
   display: flex;
   align-items: center;
   overflow: hidden;
 }
 
 .more-sample img {
-  max-height: 34px;
+  max-height: 44px;
   max-width: 100%;
   width: auto;
   height: auto;
@@ -1713,25 +2053,70 @@ body[data-pane="recover"] .tabs {
   text-overflow: ellipsis;
 }
 
-.card-main {
+/* ---------- 卡片：样张当主视觉，名字退成一行黑体 ---------- */
+
+/* 样张：进视口才渲染（逻辑在 app.js 的 flushSamples 里） */
+.card-sample {
+  height: 30px;
   display: flex;
   align-items: center;
-  gap: 10px;
+  overflow: hidden;
 }
 
-/* 名称按内容宽度，长名字压缩而不是换行 */
-.card-main .card-name {
-  flex: 0 1 auto;
-  min-width: 0;
+.sample-wrap {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
 }
 
-.card-meta {
-  /* 原来 flex:none，窄面板里「400 · 未分类 · 3 字重 · TTF」会把卡片右边缘顶穿，
-     被 overflow:hidden 硬切掉半个字。改成可压缩 + 省略号，右边始终收得干净。 */
-  flex: 0 1 auto;
+.sample-img {
+  display: block;
+  max-width: 100%;
+  max-height: 30px;
+  width: auto;
+  height: auto;
+}
+
+.card-foot {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+/*
+ * 字体名用系统黑体，不再拿这款字体自己渲。
+ * 道理很直白：名字是标签，要一眼认出来；真按某些手写/装饰字体渲出来，
+ * 名字反而认不出。看效果有上面那行放大的样张。
+ *
+ * 宽度优先级：名字 > 属性。名字最多占 62%，剩下的让属性自己去省略 ——
+ * 原来两边都能压缩，窄面板里名字先被压成「阿里妈妈方圆体 …」，
+ * 而「400 · 无衬线 · 3 字重 · TTF」这种次要信息反倒占着地方。
+ */
+.card-name {
+  flex: 0 0 auto;
   min-width: 0;
-  max-width: 56%;
-  margin-left: auto;
+  max-width: 62%;
+  height: auto;
+  font-family: "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB",
+    "Noto Sans CJK SC", sans-serif;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.4;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.card-foot .card-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+  margin-left: 2px;
   font-size: 10px;
   color: var(--muted);
   white-space: nowrap;
@@ -1740,16 +2125,12 @@ body[data-pane="recover"] .tabs {
   font-variant-numeric: tabular-nums;
 }
 
-.card-sub {
+.card-foot .card-badges {
+  flex: none;
+  margin-left: auto;
   display: flex;
+  gap: 4px;
   align-items: center;
-  gap: 8px;
-  margin-top: 4px;
-}
-
-.card-sample {
-  flex: 1 1 auto;
-  min-width: 0;
 }
 
 .card-badges {
@@ -1781,45 +2162,6 @@ body[data-pane="recover"] .tabs {
 .badge.warn { background: rgba(178, 93, 0, 0.13); color: var(--warn); }
 .badge.sys { background: rgba(255, 255, 255, 0.5); color: #9a9aa4; }
 .badge.dup { background: rgba(124, 92, 214, 0.14); color: #7c5cd6; }
-
-.card-name {
-  height: 22px;
-  display: flex;
-  align-items: center;
-  overflow: hidden;
-}
-
-.card-sample {
-  height: 15px;
-  display: flex;
-  align-items: center;
-  overflow: hidden;
-}
-
-.card-name img,
-.card-sample img {
-  max-width: 100%;
-  height: auto;
-  display: block;
-}
-
-/* 单行列表里名称图别撑破行高 */
-.card-main .card-name img {
-  max-height: 22px;
-}
-
-.card-sample img {
-  max-height: 15px;
-}
-
-.name-fallback {
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 
 .sample-fallback {
   font-size: 11px;
@@ -2165,6 +2507,17 @@ body[data-pane="recover"] .tabs {
   margin: 2px 0 20px;
   display: flex;
   gap: 8px;
+}
+
+/* 系统级字体不给卸载按钮，用一行小字说清楚为什么 */
+.detail-note {
+  margin: -12px 0 20px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: rgba(178, 93, 0, 0.08);
+  color: #8a5a1f;
+  font-size: 11px;
+  line-height: 1.55;
 }
 
 .btn {

@@ -1,6 +1,6 @@
 {
   "name": "fontdeck",
-  "version": "1.1.6",
+  "version": "1.1.7",
   "description": "",
   "main": "index.js",
   "directories": {
@@ -9,6 +9,7 @@
   "scripts": {
     "start": "tsx apps/service/src/main.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "verify": "tsx scripts/verify-index-cache.ts && tsx scripts/verify-web-refs.ts && tsx scripts/verify-ledger-atomic.ts && tsx scripts/verify-update-guard.ts",
     "test": "python scripts/verify-release.py",
     "probe:flip": "python scripts/probe-flip180.py"
   },

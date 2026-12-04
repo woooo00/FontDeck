@@ -12,6 +12,7 @@
  * 代价是 Node 不走系统代理（它只认环境变量），而国内访问 GitHub 基本都要代理。
  * 所以这里要自己把代理找出来：环境变量 → 注册表（WinINet 设置）→ 直连。
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -62,6 +63,8 @@ export type UpdateState = {
   panelError: string;
   /** 走过去的是直连还是代理，排障用 */
   via: string;
+  /** 包完整性：none = 调用方没给 sha256；sha256 = 已核对通过 */
+  verified: "none" | "pending" | "sha256";
   startedAt: number;
 };
 
@@ -75,6 +78,7 @@ const state: UpdateState = {
   panelUpdated: false,
   panelError: "",
   via: "",
+  verified: "none",
   startedAt: 0,
 };
 
@@ -84,6 +88,83 @@ export function getUpdateState(): UpdateState {
 
 export function isBusy(): boolean {
   return state.phase === "downloading" || state.phase === "installing";
+}
+
+/* ------------------------------------------------------------------ 下载地址校验 */
+
+/**
+ * 允许下载更新包的域名。
+ *
+ * 更新包解压出来就是「要跑的代码」（app/ 里有服务与 launcher），所以
+ * 「从哪下」和「下到了什么」两件事都得收紧。以前 /api/update/install
+ * 接受任意 https 地址：只要能让面板发一个请求，就能让它装上任意代码。
+ *
+ * 镜像 / 自建站不在这里隐式放开，必须在 data/update.json 里显式列：
+ *   { "updateHosts": ["mirror.example.com"] }
+ */
+const DEFAULT_UPDATE_HOSTS = [
+  "github.com",
+  "api.github.com",
+  "codeload.github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "github-releases.githubusercontent.com",
+  "raw.githubusercontent.com",
+];
+
+function allowedUpdateHosts(): string[] {
+  const hosts = [...DEFAULT_UPDATE_HOSTS];
+  try {
+    const cfg = JSON.parse(
+      fs.readFileSync(path.join(ROOT, "data", "update.json"), "utf-8")
+    );
+    if (Array.isArray(cfg?.updateHosts)) {
+      for (const h of cfg.updateHosts) {
+        const s = String(h || "").trim().toLowerCase();
+        if (s) hosts.push(s);
+      }
+    }
+  } catch {
+    /* 没配置就走默认 */
+  }
+  return hosts;
+}
+
+/** 每次重定向都要过一遍：攻击者可以拿一个白名单地址 302 到自己的服务器 */
+export function checkDownloadUrl(raw: string): { ok: boolean; error?: string } {
+  let u: URL;
+  try {
+    u = new URL(String(raw));
+  } catch {
+    return { ok: false, error: "下载地址不是合法 URL" };
+  }
+  if (u.protocol !== "https:") {
+    return { ok: false, error: "下载地址必须是 https" };
+  }
+  if (u.username || u.password) {
+    return { ok: false, error: "下载地址不能带账号密码" };
+  }
+  if (u.port && u.port !== "443") {
+    return { ok: false, error: "下载地址端口不合法" };
+  }
+  const host = u.hostname.toLowerCase();
+  if (!allowedUpdateHosts().includes(host)) {
+    return {
+      ok: false,
+      error: `下载地址不在允许的域名内（${host}）`,
+    };
+  }
+  return { ok: true };
+}
+
+function fileSha256(file: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const rs = fs.createReadStream(file);
+    rs.on("data", (c) => hash.update(c));
+    rs.on("error", reject);
+    rs.on("end", () => resolve(hash.digest("hex")));
+  });
 }
 
 /* ------------------------------------------------------------------ 代理 */
@@ -336,6 +417,10 @@ async function downloadToFile(url: string, dest: string, proxyUrl: string): Prom
   let current = url;
 
   for (let hop = 0; hop < 6; hop++) {
+    /* 每一跳都校验域名：白名单地址 302 到别处同样要拦 */
+    const verdict = checkDownloadUrl(current);
+    if (!verdict.ok) throw new Error(verdict.error ?? "下载地址不合法");
+
     const res = await fetchStream(current, proxyUrl);
 
     if (res.status >= 300 && res.status < 400 && res.headers.location) {
@@ -397,6 +482,24 @@ function applyPackage(zipPath: string, wantVersion: string) {
     throw new Error("更新包版本是 " + ver + "，与请求的 " + wantVersion + " 不一致");
   }
   if (!/^\d+\.\d+\.\d+$/.test(ver)) throw new Error("版本号格式不合法: " + ver);
+
+  /*
+   * VERSION 和包内 package.json 的版本必须一致。
+   * 单看 VERSION 是「包里自己写在最外层的一句话」，随手塞个包就能伪造；
+   * 两份对不上基本可以判定不是正常发布产物。
+   */
+  const pkgEntry = entries.find((e) => e.name === prefix + "app/package.json");
+  if (pkgEntry) {
+    let pkgVer = "";
+    try {
+      pkgVer = String(JSON.parse(pkgEntry.data.toString("utf8")).version ?? "");
+    } catch {
+      /* 解析不了就交给下面的结构自检 */
+    }
+    if (pkgVer && pkgVer !== ver) {
+      throw new Error(`更新包内版本不一致：VERSION 是 ${ver}，package.json 是 ${pkgVer}`);
+    }
+  }
 
   if (!entries.some((e) => e.name.startsWith(prefix + "app/"))) {
     throw new Error("更新包里没有 app 目录");
@@ -467,7 +570,11 @@ function applyPackage(zipPath: string, wantVersion: string) {
  * 几百 MB 的请求体挂在 HTTP 上，任何一次网络抖动都会让前端分不清
  * "服务端还在下" 和 "已经卡死"。轮询能随时告诉用户进行到哪一步。
  */
-export function startUpdate(version: string, url: string): UpdateState {
+export function startUpdate(
+  version: string,
+  url: string,
+  expectSha256?: string
+): UpdateState {
   if (isBusy()) return getUpdateState();
 
   state.phase = "downloading";
@@ -478,6 +585,7 @@ export function startUpdate(version: string, url: string): UpdateState {
   state.appDir = "";
   state.panelUpdated = false;
   state.panelError = "";
+  state.verified = expectSha256 ? "pending" : "none";
   state.startedAt = Date.now();
 
   const proxy = resolveProxy();
@@ -491,6 +599,21 @@ export function startUpdate(version: string, url: string): UpdateState {
       fs.mkdirSync(dlDir, { recursive: true });
 
       await downloadToFile(url, tmpZip, proxy.url);
+
+      /*
+       * 完整性校验。sha256 由前端从发布清单（GitHub Release 的 asset digest）
+       * 带过来，服务端自己算一遍比对 —— 长度对得上不代表内容对得上，
+       * 传输层被中间人换包、或者说 CDN 返回了别的文件，只有这一步能发现。
+       */
+      if (expectSha256) {
+        const got = await fileSha256(tmpZip);
+        if (got !== expectSha256) {
+          throw new Error(
+            `更新包校验不通过（sha256 期望 ${expectSha256.slice(0, 12)}…，实际 ${got.slice(0, 12)}…）`
+          );
+        }
+        state.verified = "sha256";
+      }
 
       state.phase = "installing";
       const out = applyPackage(tmpZip, version);

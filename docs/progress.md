@@ -1,5 +1,585 @@
 # FontDeck 进度
 
+## 发版 1.1.7（2026-12-04 17:33）
+
+用户确认更新日志后发版，把 11-20 之后积压的四轮改动一次性发出去（第三轮卡片改版、第四轮任意字体卸载、
+第五轮系统字体提权卸载、第五轮补卸载粒度，外加实机验收两轮修复）。
+
+- `package.json` 1.1.6 → **1.1.7**；`apps/cep/CSXS/manifest.xml` 三处同步（`ExtensionBundleVersion` /
+  `Extension` 的 `Version` / `ExtensionData` 的 `Version` 走 `1.1.7.0` 四段）。
+- 发版前 `tsc --noEmit` 0 错，`npm run verify` 四套全 PASS。
+- `python scripts/build-release.py`：完整包 150 MB、增量包 17 MB，解压后 390 MB。
+  包内 `VERSION`、`app/package.json`、`panel/CSXS/manifest.xml` 三处版本一致为 1.1.7，
+  `app/apps/service/src/elevate.ts` 已带进包（提权脚本是运行时读源码跑的，漏了会 500）。
+- `gh release create v1.1.7` 已发布，两个资产都带 `digest`（sha256），
+  面板更新校验会用上：update 包 `d963f79a…`、完整包 `203c96d7…`。
+- 线上：https://github.com/woooo00/FontDeck/releases/tag/v1.1.7
+- 本机服务重启后 `/api/update/info` 返回 `current: "1.1.7"`；`autoUpdate: false`（源码目录跑，不是安装版）。
+
+**这版仍然存在的未验证项**：系统字体卸载的真实 UAC 提权链路没有跑通过一次成功案例 ——
+本机唯一一次尝试（16:57）是用户取消或授权框未通过，`STSONG.TTF` 未删。脚本逻辑与结果回传
+只在临时目录用普通权限验过（`scripts/probe-system-uninstall.ts`，7 项 PASS）。
+
+---
+
+## 第五轮补：卸载的粒度说清楚（2026-12-04 17:25，FD-20261204-172500）
+
+用户问：「我卸载一个字体下面的其中一个字重，会把整个字体卸载吗」。
+
+答案是**不会删整个家族，但会删掉整个文件** —— 而一个 `.ttc` / `.otc` 文件里能装十几个字重。
+实测这台机器：
+
+```
+781 个 face / 745 个文件
+含多个字重的文件：18 个（全是 ttc/otc）
+最多的：h-avenir-2.ttc → 12 个字重（Book / Black / Heavy / Light / Medium / Oblique …）
+330 个家族里，124 个家族跨多个文件（平均 2.32 个文件）
+```
+
+所以点 Avenir 的「Heavy」卸载，删的是 `h-avenir-2.ttc` 整个文件 —— 里面 12 个字重一起没。
+家族里另外 6 个在别的文件里的字重不受影响。
+
+原来的界面只有一个「卸载这个字体」，用户没法判断自己删的是什么粒度。改：
+
+- `apps/service/src/main.ts` 详情接口新增 `fileFaces` / `fileFaceCount`（同一 filePath 下的所有 face）。
+- 详情页按钮文案：单 face 文件仍是「卸载这个字体」，多 face 文件改成「卸载整个文件」；
+  第一次点击时进一步变成「确认卸载 12 个字重」。
+- 详情页多一段提示，列出同文件里的其他字重：「这个文件是字体集合，里面还装着 11 个字重：
+  Book、Book Oblique、… 想只去掉其中一个字重是做不到的」。
+- 卸载成功的 toast 也带上「（连同另外 11 个字重）」。
+
+验证：`/api/fonts/<Avenir-Heavy>` 返回 `fileFaceCount=12`，`fileFaces` 列出 12 个字重；
+面板实测按钮文案与提示正确。`tsc` 0 错，`verify` 四套全过。截图 `data/ui-pack-uninstall.png`。
+
+---
+
+## 第五轮：系统字体也能卸（按需提权）（2026-12-04 17:05，FD-20261204-170500）
+
+版本号仍 **1.1.6**，资源串 `style.css?v=74` / `app.js?v=72` / `update.js?v=6`。
+
+### 先把权限摸清楚（这决定了方案）
+
+用户要求「直接卸载系统字体」。实测这台机器：
+
+```
+系统字体文件   427 个
+所有者         197 个 NT AUTHORITY\SYSTEM / 165 个 TrustedInstaller / 65 个 Administrators
+Administrators 在 ACL 里的权限：ReadAndExecute (0x1200a9)，带 DELETE 位的：0 个
+```
+
+结论很硬：**「管理员直接删」这条路不存在**。必须
+`拿所有权 → 授 FullControl → 再删`，也就是微软自己在「设置 → 字体」里干的那一套。
+而拿所有权本身就要管理员令牌 + SeTakeOwnership 特权。
+
+### 架构选择：不做常驻提权
+
+考虑过「整个服务用管理员启动」，否掉了：
+
+- 那等于开机常驻一个提权进程，还监听 127.0.0.1 的 HTTP 端口；
+- 本机任何进程都能调它的接口，就是一个提权后门。
+
+改成**按需提权**：用户点卸载时，起一个一次性 PowerShell（`Start-Process -Verb RunAs`），
+干完就退。代价是每次要过一次 UAC，这是 Windows 的硬规则，绕不过去。
+
+### 实现
+
+`apps/service/src/elevate.ts`（新）
+- 内嵌提权脚本 `ELEVATED_SCRIPT`，运行时写到 `%TEMP%\fd-elev-*`，执行完连目录一起删掉
+  （脚本里带着完整字体路径，不该留在临时目录）。
+- 参数全走**环境变量**：`FD_FONT_PATHS`（换行分隔）、`FD_BACKUP_DIR`、`FD_RESULT_FILE`。
+  不走命令行 —— 字体路径里有中文、空格、括号，拼引号迟早出事。
+- 结果通过 `result.json` 回传；UAC 被拒时识别 `canceled/cancelled/被用户取消`，
+  翻译成「你在 UAC 授权框里点了否」，而不是一句 Failed。
+- `FD_WIN_FONTS` / `FD_NO_ACL_FIX` 两个开关只服务自动化测试。
+
+提权脚本三步：
+1. **先备份**到 `%LOCALAPPDATA%\FontDeck\backup\<时间戳>_sys_<文件名>`
+2. 摘注册表（HKLM + HKCU 都扫；系统字体的值常常是裸文件名，要拼回 `%WINDIR%\Fonts` 再比）
+3. `RemoveFontResource` → `takeown /f ... /a` → `icacls ... /grant *S-1-5-32-544:(F)` → `Remove-Item`
+   最后广播 `WM_FONTCHANGE`。
+
+`packages/win-font/src/installer.ts`
+- 新增 `fontBackupDir()`、`recordSystemUninstall()`（只留痕，卸载动作在提权进程里做）。
+
+`apps/service/src/main.ts`
+- 新增 `isSystemFontPath()`、`uninstallSystemFonts()`。
+- `/api/uninstall` 的 family 分支现在两头都处理：用户级走普通权限，系统级走一次提权批量删
+  （整族七八个文件只弹一次 UAC）；`skipped` 从此恒为 0。
+
+前端
+- 卡片有 `userFiles` 或 `systemFiles` 都出 ×；确认层分行说明「用户级 N 个（直接删）」和
+  「系统级 N 个（要 UAC 授权）」，并加一句界面字体的风险提示。
+- 详情页系统字体给「卸载（需管理员权限）」，点击后按钮显示「等 UAC 授权…」。
+- 确认态卡片高度 156 → 186px（多了风险提示那一段），底色收到 0.985 免得透出下一张卡。
+
+### 三个坑
+
+1. **UTF-8 BOM**：PS 5.1 读无 BOM 的 `.ps1` 按 ANSI 解码，脚本里的中文把引号一起崩掉，
+   报「表达式缺少右 )」。写文件时加 `\uFEFF`。
+2. **不要用 JSON 传路径**：`@($env:X | ConvertFrom-Json)` 里那个数组不会被 `@()` 展开，
+   `foreach` 拿到的是一整个 `Object[]`，`GetFullPath` 直接报「不支持给定路径的格式」。
+   改换行分隔。
+3. **takeown/icacls 的 stderr**：`2>&1 | Out-Null` 会把外部 exe 的错误行变成 ErrorRecord，
+   配 `EAP=Stop` 直接抛异常、整个文件判失败。这几步必须临时 `Continue` + try/finally。
+
+### 验证
+
+- `scripts/probe-system-uninstall.ts`（保留）：用 `FD_WIN_FONTS` 把「系统字体目录」指到临时目录、
+  `FD_NO_ACL_FIX` 跳过 ACL 那步，不提权跑完整流程 —— 7 项断言全 PASS（备份大小一致、原文件消失、
+  不存在的路径报错不崩、结果 JSON 格式正确）。
+- 面板实测：搜「宋体」，华文宋体卡片的确认层正确列出 `华文宋体.ttf、STSONG.TTF` 并区分用户级/系统级；
+  详情页按钮是「卸载（需管理员权限）」，说明文案完整。
+- `tsc --noEmit` 0 错；`npm run verify` 四套全 PASS。
+- 截图：`data/ui-uninstall-sys.png`。
+
+### 未验证（必须在真机上点一次）
+
+**真实 UAC 提权那一步没有跑过。** 脚本逻辑、参数传递、结果回传都是在临时目录里用普通权限验的；
+`Start-Process -Verb RunAs` 能不能从这个后台服务正确弹出授权框、点「是」之后 takeown/icacls 是否
+真的把文件删掉，只能由用户在面板里实际点一次才知道。第一次试建议拿一个确实不用的第三方字体。
+
+---
+
+## 第四轮：卸载不再只认台账（2026-12-04 16:45，FD-20261204-164500）
+
+版本号仍是 **1.1.6**，资源串 `style.css?v=72` / `app.js?v=71` / `update.js?v=6`。
+
+### 为什么原来的卸载按钮永远不出现
+
+台账 `installed.json` 里 0 条记录 —— 用户从来没通过 FontDeck 装过字体，那 320 个
+用户级字体全是自己在 Windows 设置里拖进去的。而 `uninstallFont()` 只认台账：
+
+```
+if (!record) return { ok:false, error:"台账里没有这条记录（只允许卸载本工具装过的字体）" }
+```
+
+所以详情页那句 `if (f.installedRecordId)` 恒为假，按钮一次都没渲染过。
+
+### 能力边界（这轮定下来的）
+
+- **用户级**（`%LOCALAPPDATA%\Microsoft\Windows\Fonts`）：完全可控。删文件不需要
+  管理员权限，注册表在 HKCU，`removeFontResource` 只影响当前会话。
+- **系统级**（`C:\Windows\Fonts`）：做不到，也不该做。要管理员权限改 HKLM + 系统目录，
+  FontDeck 是以普通用户权限跑的常驻进程。
+
+所以系统字体**不给按钮**，详情页给一行说明引导到「设置 → 个性化 → 字体」。
+
+### 改了什么
+
+`packages/win-font/src/win32.ts`
+- 新增 `RegEnumValueW` 绑定、`listFontRegistryValues()`、`deleteFontRegistryValuesByPath()`。
+- 按路径删登记，只认**值里带完整路径且等于目标**的条目。Windows 给系统字体存的是裸
+  文件名（`msyh.ttc`），这批一律不碰 —— 宁可留一条删不掉的登记（界面显示「文件丢失」），
+  也绝不误伤系统字体。
+
+`packages/win-font/src/installer.ts`
+- `uninstallFont()` 拆出 `doUninstall(ledger, record)`。
+- 新增 `uninstallFontByPath(filePath)`：台账里没有就**现场收养**一条记录（只构造对象、
+  先不落盘），走同一套卸载流程。失败就当没发生，成功时随状态变更一起写台账，之后照样能还原。
+- 删登记改成「按路径优先，一条都没删到才退回按注册名删」。
+- rename 撞上 `EBUSY/EPERM/EACCES` 时说人话：「正被别的程序占用（多半是 Illustrator 或
+  Office）……登记已经从系统里摘掉了，重启后会重新出现」。
+
+`apps/service/src/main.ts`
+- `/api/uninstall` 支持 `{ family }`（整族）、`{ path }`、`{ id }` 三种入参。
+- 整族卸载只动 `scope === "user"` 的 face，返回 `done` / `failed` / `skipped`。
+- `slimFamily()` 新增 `userFiles`（用户级文件名去重）和 `userFaceCount`。
+
+前端
+- 卡片右上角 `×`，**悬停才浮出来**；点击弹出覆盖整卡的确认层，写明「会删除这 N 个文件：
+  文件名、文件名」，红色「卸载」+ 灰色「取消」。
+- 卡片是否显示 `×` 看的是 `userFiles.length`，不是 `g.scope` —— Arial 这类家族 scope 是
+  system，但底下挂着 7 个用户自己装的副本，清重复副本时同样需要入口。
+- 详情页 `f.scope === "user"` 也给卸载按钮（不再依赖 `installedRecordId`）；系统级显示说明条。
+- 确认态卡片强制撑到 156px（`.card.is-ask`），不然鼠标一离开就缩回 74px，文件名被裁掉。
+
+### 一次真实事故（已完整还原）
+
+测「系统字体必须被拒」时拿了「华文宋体」当靶子，结果它返回
+`{ok:true, done:["华文宋体.ttf"], skipped:1}` —— 这个家族里混着**系统级正本 STSONG.TTF**
+和**用户级副本 华文宋体.ttf**（11,690,820 字节），我按整族卸载把用户那份移走了。
+
+处理：先调 `/api/restore` 被拒（系统里已有同名的 `STSong (TrueType)` 登记），改用一次性
+脚本把备份文件复制回原位 + 补写 HKCU 登记 + `AddFontResource`，核对字节数一致、备份清空、
+台账清零。字体目录仍是 320 个文件，无损失。
+
+这件事直接改掉了设计：确认层必须列出**具体文件名**，不能只说「卸载这个字体」。
+
+### 验证
+
+- `scripts/probe-uninstall-adopt.ts`（保留）：造一个「不是本工具装的」用户级字体 →
+  按路径卸载 → 7 项断言全 PASS（原文件移走、备份存在、台账写了 uninstalled + backupPath、
+  注册表登记清掉、系统字体被拒）。
+- 面板实测：48 张卡里 19 张有 `×`；点开确认层文案正确；取消能收回；
+  Arial MT Pro 详情页有「卸载这个字体」，来源显示「用户级」。
+- `npx tsc --noEmit` 0 错；`npm run verify` 四套全 PASS。
+- 截图：`data/ui-uninstall-v2.png`（确认层）、`data/ui-uninstall-detail.png`（详情页按钮）。
+
+### 没做的
+
+- 系统级字体卸载（需要提权，当前架构不做）。
+- 已卸载列表的「还原」在界面上仍然没有入口，`/api/installed` 返回的 `uninstalled` 没人消费。
+
+---
+
+## 第三轮：样张主导的卡片 + 跟随 AI 选区（2026-12-04 16:10，FD-20261204-161000）
+
+版本号仍是 **1.1.6**（按约定只有"上传更新"才升版本），前端资源串走到 `style.css?v=70` / `app.js?v=68`。
+
+### 卡片布局反转
+
+用户给了一张用绿框标出"大号字体名 + 小号样张"的旧卡片，要求反过来：样张当主视觉，字体名用通用黑体缩小放下方。
+
+`buildCard()` 的结构从「名字(SVG) → 样张」改成：
+
+```
+.card-sample   样张，34px / maxWidth 360
+.card-foot     字体名（黑体 12.5px/600，纯文本）+ 元信息 + 角标
+.card-more     悬停展开：44px 大样张 + 详情
+```
+
+`.slot` 58→74px，`OPEN_H` 126→156px，删掉 `.card-main` / `.card-sub` / `.name-fallback` / 旧的 15px 样张规则。
+
+### 样张跟着选区走
+
+- `host.jsx` 新增 `fdSelectionText()`：`app.selection` 里找 `TextFrame`（取 `textRange.contents`）或 `TextRange`（取 `contents`），压掉换行和连续空格，截 40 字符。
+- `app.js`：`liveSample` 存 localStorage（`fd.sample`），`clipSample()` 按中文 10 字 / 西文 20 字符截断，`sampleFor()` → `makeSample()` 生成 URL，筛选区下方出现 `#sampleBar` 提示条（`样张 xxx ×`），× 回默认样张。
+- `pollSelection()` 每秒一次 `evalJsx("fdSelectionText()", 3000)`，`samplePollBusy` 防堆积；非 CEP 环境不跑，「恢复转曲」页不跑。
+- **只在取到非空文字时才换样张** —— 在 AI 里取消选区（点空白）时面板保持上次的文字，不跳回「永和九年」。想回默认走 ×。
+
+### 只渲染看得见的
+
+不用 `img loading="lazy"`（CEP 12.1 里不可靠），自己用 `getBoundingClientRect` 算：`scheduleFlush()` 排队，`flushSamples()` 在滚动/重绘时把进入视口的 `[data-src]` 换成真 `src`。
+
+实测：96 张卡首屏只渲 21 张，滚到 50% 后累计 57 张，其中视口内 26 张全部有图。
+
+### 几个踩过的坑
+
+- `repaintSamples()` 一开始只查 `#grid`，常用区（`#favGrid`）不跟随 → 改成查所有 `.sample-img`。
+- 字体名被压成「阿里妈妈方圆体 …」→ `flex: 0 0 auto` + `max-width: 62%`，让元信息去省略。
+- 样张截断后补「…」，在空心字体（华文彩云）里变成三个空圈，很扎眼 → 截断不再补省略号。
+- 中文样张在卡片里最大只能显示到 `卡片宽 / 字数 ≈ 24px`（autoFit 上限），要更大只能减字数。目前中文取 10 字、画布 360，实测显示 24px。
+
+### 已知现象（属设计内）
+
+`HarmonyOS Sans` 的 `hasCJK=false`，选中中文时预览接口返回 404（`filterSupportedChars` 把中文字形全滤掉），于是按兜底显示它自己的英文样张 `Aa Bb Cc 0123`。截图里那张卡就是这个情况。
+
+### 待验证
+
+`fdSelectionText()` 需要**完全退出 Illustrator 再重开**才会被加载。当前 AI 进程启动于 12:24:55，`host.jsx` 改于 15:37:17，用 `__adobe_cep__.evalScript("(typeof fdSelectionText)")` 探到 `undefined`（而 `fdPing` 是 `function`），确认跑的还是旧 JSX。轮询链路（选区 → 样张）尚未在真机端到端跑通。
+
+---
+
+## 实机验收第二轮：拖拽安装的真凶是 File 内容读不到（2026-12-04 15:15，FD-20261204-151500）
+
+### 现象
+
+用户拖入 `Arial-Bld.ttf`，卡片显示「预览失败：Failed to fetch」。上一轮已经把
+失败原因救回来了（从「—」变成这句话），但这句仍然是浏览器层面的黑话。
+
+### 定位
+
+`data/client.log` 记到了请求原貌：
+
+```
+{"tag":"inspect-catch","payload":{"name":"Arial-Bld.ttf","mode":"file",
+ "path":"","size":0,"hasFile":true,"error":"预览失败：Failed to fetch"}}
+```
+
+`size: 0`，同时 `data/api.log` 里**一条 `/api/inspect-raw` 都没有**，而同一时刻的
+`POST /api/debug/log` 是 200。结论很清楚：请求根本没离开浏览器，跟服务、跟网络、
+跟 CSRF 都无关 —— Chromium 在发送前就把一个 0 字节的 body 拒了，只抛 `Failed to fetch`。
+
+为什么是 0 字节：`C:\Windows\Fonts` 是受 ACL 保护的目录，从那里拖出来的 `File`
+对象拿不到内容。用户拖的正是系统字体。
+
+### 关键发现：CEP 里 File 带真实路径
+
+在面板里查 `File.prototype`：
+
+```
+["name","lastModified","path","lastModifiedDate","webkitRelativePath","constructor"]
+UA: Chrome/99.0.4844.84 AdobeCEP/12.1.0
+```
+
+`path` 在原型上（get/set 都有），`DataTransferItem.webkitEntries` 为 false。
+也就是说 CEP 12.1 虽然内核是 Chromium 99（Chrome 87 之后正经浏览器里已经删了
+`File.path`），但 Adobe 还留着这个非标属性。
+
+### 修复（`apps/web/app.js`）
+
+1. **拖拽优先拿 `file.path` 走本地路径**（`/api/inspect` → `/api/install`）。
+   既不复制几十 MB 的字体，也彻底绕开「浏览器读不到文件内容」。拿不到 path
+   才退回二进制上传。
+2. 0 字节且没路径时**不发请求**，直接给一句人话：「这个文件读进来是空的
+   （0 字节），浏览器没拿到内容。点右上角「+」从文件对话框选一次，或者先把
+   文件复制到桌面再拖。」`+` 走的是 `cep.fs.showOpenDialog`，拿到的是真路径，
+   已经实测 200。
+3. 新增 `insFail()`：已经是给用户看的话就不再套「预览失败：」前缀。
+
+### 实测（面板里派发真实 drop 事件）
+
+| 场景 | 结果 |
+|---|---|
+| File 0 字节 + `path=C:\Windows\Fonts\arial.ttf` | `POST /api/inspect 200`，卡片「Arial · 1021 KB」+「同名已存在：Arial (TrueType)」 |
+| File 0 字节 + 无 path | 「这个文件读进来是空的（0 字节）…」，不再出现 Failed to fetch |
+
+**待用户确认**：真实从资源管理器拖拽时 CEF 是否真的把 `path` 填上。填上就走路径、
+一次成功；没填会看到上面那句空文件提示，那就改用 `+` 按钮，两条路都是通的。
+
+## 实机验收第一轮：安装预览的失败原因看不见（2026-12-04 15:05，FD-20261204-150500）
+
+### 现象
+
+用户拖入 `MiSanS-Normal.ttf`，安装卡片显示「共 1 个文件 · 失败 1」，行里
+文件名正常、失败原因那行只有一个「—」，右侧「未安装」。等于什么都没说。
+
+### 定位（不是猜的，连进面板看的）
+
+`.debug` 里配了远程调试端口 8866，`/json/list` 能拿到面板 iframe 的
+`webSocketDebuggerUrl`。写了个标准库的最小 CDP 客户端（`scripts/cdp-eval.py`，
+本机没装 websocket-client / ws，为看一眼报错装依赖不值当），在 iframe 里直接执行：
+
+| 探测 | 结果 |
+|---|---|
+| `typeof window.cep` / `cep.fs` | `object` / `true` |
+| `GET /api/health` | 200 |
+| `POST /api/inspect`（JSON，+ 按钮那条） | 200，返回完整 face 信息 |
+| `POST /api/inspect-raw`（octet-stream + File，拖拽那条） | 200，返回 `不是有效的字体文件` |
+| 页面里的 script | `app.js?v=59`（说明热更新生效） |
+
+**结论：通道全是通的，那条「—」不是网络问题。** 真正的缺陷在前端：
+
+`insMeta(row)` 原来写的是 `if (!info) return esc(fmtSize(row.size))`，而
+`insInspectAll` 的 `.catch`（请求本身失败：服务正在重启、连接被拒、响应不是
+JSON）只设了 `row.error`、没设 `row.info`。于是这条唯一的信息被扔掉，
+UI 退化成一个「—」，用户和排查的人都没有任何线索。
+
+### 修复（`apps/web/app.js`、`apps/service/src/main.ts`、`apps/web/style.css`）
+
+1. `insMeta` 先读 `row.error`，再读 `info`，任何情况下都不再出现空的「—」。
+2. 新增 `insFetchJson()`：非 JSON 响应也要说出 HTTP 状态（原来只会抛
+   `Unexpected token`，比「—」好一点但依然没用）。
+3. 失败分两种，状态列分开写：`failKind=inspect` → 「不可安装」，
+   `failKind=install` → 「安装失败」。以前一律「未安装」，会让人以为是安装环节的事。
+4. **失败行加「重试」按钮**（`.ins-retry`，事件委托，行是重绘重建的，不能逐行绑）。
+   服务刚好在重启、U 盘刚插上，重来一次就好，不必取消再整批重选。
+   抽了 `insApplyInspect` / `insApplyInspectError`，首次解析和重试共用一份判断。
+5. 后端错误话术：fontkit 对「像字体但结构坏了」的文件抛的是
+   `TypeError: Cannot read properties of null (reading 'typeList')` 而不是
+   `Unknown font format`，原来落到「读不出字体信息」这种没信息量的话上。
+   正则补上 `typeerror|cannot read propert`，归到「不是有效的字体文件」；
+   前端对「读不出字体信息」这种说不清的，附 60 字底层原文。
+6. **新增接口访问日志 `data/api.log`**（2MB 轮转一份，只记 `/api/`）。
+   以前本地只有启停记录，出问题只能靠用户复述一句两秒后就被覆盖的提示。
+   这轮就是被这件事卡住的，加这行以后「请求没发出去」和「发出去回了什么」
+   一眼分得清。`res.on("finish")` 记状态码和耗时，`close` 且未 finish 时记 `aborted`。
+
+### 实测
+
+在真面板里（CDP）派发 `drop` 事件拖入一个 4096 字节的假 ttf：
+
+```
+name : MiSanS-Normal.ttf
+meta : 不是有效的字体文件（可能损坏、被截断，或者后缀和实际格式不符）
+state: 不可安装 | 重试
+```
+
+点「重试」→ `api.log` 里确实多出一条 `POST /api/inspect-raw 200`，
+行状态正常回落为失败（假文件 3ms 就解析完，采样时已经是终态）。
+
+### 顺手记一笔（未改）
+
+`api.log` 里 `/api/fonts/1ff8fb19ca49/preview.svg` 三次都是 404。这是设计内的
+（渲染不出就 404，让前端 `img.onerror` 换成 HTML 文字兜底），但同一款字体每次
+刷新都重试一遍渲染（37~121ms），说明渲染失败的结果没被缓存。量级很小，先不动。
+
+## 审核项集中修复（2026-12-04 11:20，FD-20261204-112000）
+
+上一节列的审核问题，除「装完字体要给重启提示」按实际行为另说之外全部落地。**未提交、未升版本号**。
+
+### 一、台账原子写（`packages/win-font/src/installer.ts`）
+
+- `writeLedger`：写 `.tmp` → `fsync` → 把旧文件复制成 `.bak` → `rename` 原子替换。
+  以前是 `writeFileSync` 直接覆盖，写一半被杀就留下半截 JSON，`readLedger` 返回空，
+  已装字体全部变成「面板看不见、也卸不掉」的孤儿。
+- `readLedger`：主文件解析失败时回退 `.bak` 并打日志；两个都坏才返回空台账（不抛）。
+- 安装路径补回滚：注册表写成功但台账写失败 → 摘掉刚写的注册值、删掉复制过去的文件。
+- 卸载路径：字体已经从系统摘掉了，如果台账写失败，返回 `ok:true + warning`，
+  不再谎报成「卸载失败」；前端把 warning 显示在提示里。
+- `uniqueTargetPath` → `copyToUniqueTarget`：用 `COPYFILE_EXCL` 复制，重名时自动
+  `-fd1` 后缀。原来的「先 existsSync 再 copy」在并发安装同一文件时会互相覆盖。
+
+### 二、写接口只认同源（`apps/service/src/main.ts`）
+
+`originAllowed` 以前放行 `null`（给 file:// 面板留的）和**任意** `127.0.0.1:*`。
+现在的规则：
+
+| Origin | 结果 |
+|---|---|
+| 无（curl / launcher / 原生客户端） | 放行 |
+| `http://127.0.0.1:<本端口>` 或 `http://localhost:<本端口>` | 放行 |
+| `null`（sandbox iframe）、跨站域名、别的本地端口 | 403 |
+
+浏览器对 POST 一定会带 Origin 且页面伪造不了，所以这一条就够挡 CSRF。
+没有再引入 token，是因为面板 UI 本身就是服务同源的 iframe（`boot.js` 用 iframe 加载
+`http://127.0.0.1:47615/`），同源请求带的就是本端口 Origin —— 多层令牌只会多一条会坏的链路。
+
+实测（47616 隔离实例）：跨站 403、`null` 403、别的本地端口 403、同源 200、无 Origin 200；
+preflight `null` 403、跨站 403、同源 204。
+
+### 三、更新包完整性（`apps/service/src/updater.ts`）
+
+- **下载域名白名单**：默认只放行 github.com / api.github.com / codeload /
+  objects.githubusercontent.com / release-assets.githubusercontent.com / raw；
+  镜像必须写进 `data/update.json` 的 `updateHosts`。**每一跳重定向都重新校验**
+  （白名单地址 302 到别处同样拦）。
+- 地址还必须是 https、不带账号密码、端口为空或 443。
+- **sha256 校验**：`/api/update/install` 接受 `sha256`，前端从 GitHub Release 的
+  `asset.digest` 取（`update.js` 新增 `sha256Of()`），下载完服务端自己算一遍比对，
+  不符就报错并删包。没有 digest 的旧发布退化为「只做域名 + 结构校验」，状态里
+  `verified: "none"` 如实反映。
+- `applyPackage` 增加交叉校验：zip 里 `VERSION` 与 `app/package.json` 的 version 必须一致。
+
+### 四、装卸载互斥
+
+`withFontLock()`：install / install-raw / uninstall / restore 全部排进同一条 promise 链。
+以前两个请求交错跑会「各自读同一份台账、各写一次」，注册表/文件/台账三者对不上。
+
+### 五、其余健壮性
+
+- `registry.ts` 的 `ERROR_MORE_DATA`：按系统回报的长度扩容后**重新枚举同一个索引**
+  （上限 name 16K 字符 / data 1MB），不再静默跳过超大值。
+- 缓存：`ScanCache.dirty`，没有新解析也没有剪枝就不重写 520KB 的缓存文件。
+  热启动日志现在会多一句「缓存无需重写」。
+- `restoreFont` 增加查重：还原前比对当前注册名，同名字体已被重新装过就拒绝，
+  并回滚已写入的注册值与复制过去的文件（以前会直接把别人的字体顶掉）。
+
+### 六、前端与 JSX
+
+- `fdApplyFont` / `fdApplyToGroup` 逐项 try/catch，返回 `changed` + `failed` + `firstError`；
+  面板显示「已应用到 N 处，M 处失败」。以前一处失败就整批中断，表现为「点了一半」。
+- 装完字体的提示补一句「字体菜单里还没出现的话，完全退出 Illustrator 再打开」。
+- `style.css?v=66`（未改）/ `app.js?v=57` / `update.js?v=6`。
+
+### 七、新增自检
+
+- `scripts/verify-ledger-atomic.ts`（13 项）：卸载后台账仍完整、`.bak` 是写前快照、
+  无 `.tmp` 残留、主台账损坏回退备份、双坏不抛、还原冲突被拒且不落文件、正常还原可回滚。
+- `scripts/verify-update-guard.ts`（9 项）：协议 / 账号密码 / 端口 / 域名白名单 /
+  后缀伪装 / `updateHosts` 增量放行。
+- `scripts/verify-web-refs.ts` 加一条：所有本地 js/css 都必须带 `?v=N`（`update.js` 以前漏了）。
+- `npm run verify` 串起四个自检。
+
+### 八、踩坑记录（重要）
+
+**自检脚本第一次跑把假注册表值写进了真实 HKCU**：`restoreFont` 那一步是真实调用，
+会写 `LedgerTest (TrueType)` → 临时目录里一个随后被删掉的文件。结果面板里多出一个
+「字体文件已丢失」的僵尸项（face 783 → 784）。已清理，并在脚本收尾加了
+`deleteFontRegistryValue` + 复查断言。
+
+同时暴露一个真实设计瑕疵：**缓存文件在仓库 `data/`，但有效性依赖字体目录**。
+我用隔离的 `LOCALAPPDATA` 起测试实例时，它把真实缓存覆盖成了「临时目录 + 451 face」
+的版本，之后正式服务启动只能全量重扫（命中 0 / 解析 747）。生产上单实例无影响，
+但以后跑测试实例要连 `data/` 一起隔离（或给 `indexCachePath()` 加环境变量覆盖）。
+
+## 索引落盘 / 未分类收尾 / 安装预览（2026-12-04 11:00，FD-20261204-110056）
+
+`docs/progress.md` 末尾「下一步」清单里的前三项，一轮做完。**未提交、未升版本号**（等指示再发版）。
+
+### 一、索引落盘 + 增量刷新（`packages/font-core/src/scanCache.ts`，新）
+
+缓存键 = 规范化路径，失效判据 = `size` 相同且 `|mtime 差| < 1s`；产物 `data/font-cache.json`；
+先写 `.tmp` 再 `rename`，保证原子（这个项目以前被非原子写坑过，见下面审核项）。
+`version` 不符、字体目录列表变了、JSON 坏掉 —— 一律作废重扫，不当缓存用。
+
+`scan.ts` 加 `options.cache`；命中时**拷贝** face 再套当前注册状态（注册状态绝不缓存，
+否则改了注册表还得等缓存过期），扫描结束清理已消失文件的条目，计数按单次扫描重置。
+
+| | 耗时 | 命中 | 解析 |
+|---|---|---|---|
+| 冷启动 | 1645ms | 0 | 747 |
+| 热启动 | 27~30ms | 747 | 0 |
+
+缓存文件 520KB，face / 家族数与全量扫描完全一致（783 / 316）。
+自检 `scripts/verify-index-cache.ts` 7 项：冷启全解析、热启 0 解析且结果逐字节一致、
+替换一个文件只重解析 1 个、删文件条目被清、坏 JSON / 版本不符 / 目录变更均作废。
+
+**注意**：`CACHE_VERSION` 是给「解析产物结构变化」用的。以后动 `parse.ts` 的分类逻辑
+（比如再加词表、调阈值），**必须同时把 CACHE_VERSION +1**，否则老缓存会把旧分类继续喂出来。
+
+### 二、「未分类」212 → 11 face（27% → 1.4%）
+
+先量了一遍：未分类 212 个 face 里**西文 200、中文只有 12** —— 和直觉相反，中文不是主因。
+这 212 个的 `sFamilyClass` 全是 0，`panose.bFamilyType` 里 149 个是 0、62 个是 2 但
+`bSerifStyle=0`，元数据这条路是死的。
+
+于是走**字形几何**：取字形 `I`，比较「上端 7% 墨迹宽 / 中段 10% 墨迹宽」——无衬线 ≈1.00，
+衬线 ≥1.7（实测衬线 p50 = 2.42）。阈值 ≤1.3 判无衬线、1.7~4.5 判衬线，中间留空不猜。
+
+自造过两个 bug，都值得记：
+- `pts.length < 8` 把四点矩形的 `I` 直接跳过了 —— 四点矩形是合法字形，不能按点数判。
+- 只采样曲线段、没采样直线段和 `closePath` 收边，中段宽度恒为 0，全部退化到不可靠的 `H` 判据。
+
+同时把中文 / 日韩本地名并进名称匹配，词表重排（衬线在书写体**之前**，否则「书宋」被判成书法），
+新增宋 / 明 / 仿宋 / 黑 / 雅黑 / 圆 / 幼圆 / 等线 / 隶 / 魏 / 篆 / 行书 / 行楷 / 草 / 舒体 / 书体 /
+瑶 / 笔 / 彩云 / 琥珀 / 少女 / 卡通 / 综艺 / 装饰 / 海报 / 标题字 + 拼音名
+（simsun / simhei / simkai / fangsong / songti / heiti / kaiti / kaku / kozmin / pingfang / 普惠 / 方圆 / 冬青 / 兰亭）；
+细字重门槛 0.02em → 0.01em。
+
+结果：face 212→11（1.4%），家族全未分类 65→9（2.8%），中文 12→0。
+剩 11 个：Lato 拼音子集、Allura / Benedict（书法，比值 >4.5，**故意不猜**）、
+NamKhone / Nazanin / Thabit / Aldhabi（阿拉伯 / 泰文）、Marlett、Candara Light、Manison、Safira March。
+代价：全量扫描 1446 → 1518ms（几何判据只在名称 / OS2 / panose 全判不出时跑，约 212 个 face；
+命中缓存时完全不跑）。
+
+### 三、安装界面拖入预览 + 批量进度
+
+后端 `inspectFontFile()`：只解析、不落盘、不写注册表；校验存在性 / 是否文件 / 后缀白名单
+（与安装器同一份）、解析失败翻成人话并保留 detail、用 `readFontRegistry()` + `makeRegName()`
+判同名冲突。两个路由：`POST /api/inspect-raw`（二进制上传，写 `data/uploads/probe_*` 临时文件，
+finally 删）、`POST /api/inspect`（本地路径）。
+
+前端删掉 `afterInstall` / `installByPath` / `installByFile` 和「1.5s 延时串行 + 每次装完清搜索 +
+整页重载」的旧逻辑，改成 `insOpen → insInspectAll（串行解析）→ insRun（串行安装、逐条状态、
+进度条、结束只刷一次 load(true) 且不清搜索）`。新增底部玻璃卡片 `.ins-*`，沿用 `--glass` /
+`--r-` / `--accent` / warn 变量与 CEP99 写法，进度条复用 `rec-progress-flow` 动画。
+CEP 多选对话框改 `showOpenDialog(true, ...)`，走 `insOpenWithPaths`。
+
+**验证时挖出两个真 bug，其中一个不是这轮引入的：**
+
+1. 安装卡片被我插在 `<script>` 之后 → `app.js` 顶层 `insGo` 拿到 null 直接抛错，
+   面板后半截全废。挪到脚本前。
+2. `#toast` 和 `#dropHint` **原本就声明在脚本之后** —— 也就是说 `toast()` 一直在静默抛
+   `TypeError`，提示从来没弹出来过，拖拽高亮也从没生效过。一并挪到脚本前。
+
+新增静态自检 `scripts/verify-web-refs.ts`（id 引用完整性、静态节点必须在 app.js 之前、
+安装卡片节点 / 样式类齐全、资源带 `?v=N`），把这类「JS 先于 DOM」的错误挡在提交前。
+
+浏览器实测（内置浏览器，47616）：模拟 drop 两个文件 → 卡片弹出、显示
+「共 2 个文件 · 失败 1 · 同名跳过 1」、冲突行橙色「同名已存在：Georgia (TrueType)」、
+坏文件行「未安装」+ 可读原因、安装按钮禁用。
+
+`style.css?v=66` / `app.js?v=56`（只改前端，**不用重启 AI**，关掉面板再打开即可；
+服务已用 launcher 重启加载新代码）。
+
+### 四、审核发现的其它问题（本轮**只报告未修**，按严重度）
+
+1. **`installer.writeLedger` 非原子**：`writeFileSync` 直接覆盖 `installed.json`，写一半崩 →
+   台账坏 → `readLedger` 返回空 → 已装字体成孤儿，面板再也卸不掉。建议 tmp + rename。
+2. **`Origin: null` 被放行**：CEP 是 `file://`，所以必须放 null，但 `<iframe sandbox>` 也能造
+   null Origin，配合 content-type 白名单可越过 preflight 打写接口。
+   建议服务把一次性 token 写进 `port.json`，boot.js 读出后前端带 `X-FontDeck-Token` 头。
+3. **更新包无完整性校验**：`/api/update/install` 接受前端传来的任意 `url` + `version`，
+   `applyPackage` 只校验 VERSION 和目录结构，不算 hash 不验签 —— 和 ② 串起来就是任意代码执行。
+4. **安装 / 卸载无互斥**：两个请求同时装同一文件，可能都写注册表、台账两条记录
+   （`uniqueTargetPath` 有竞态窗口）。
+5. `readHive` 遇 `ERROR_MORE_DATA` 直接 `continue`，超大注册表值会被静默跳过（罕见）。
+6. `loadIndex` 无并发保护，首次启动并发请求会重复全量扫描（有缓存后代价低）。
+7. 缓存每次启动全量重写 520KB（可改成「只有 miss 或删除时才写」）。
+8. `fdApplyFont`（host.jsx）逐项赋值没有单条 try/catch，一个对象失败就中断整批。
+9. 装完字体后 Illustrator 字体菜单不会立刻出现新字体，UI 里没有「重开 AI 才可见」的提示。
+
 ## 单行被劈成两段 + 字体比对全库被门槛淘汰（2026-11-19 09:26，FD-20261119-092620）
 
 用户报「少字或多字、字体不对」，备注「识别多字，字体识别没成功，特殊符号识别错误」。

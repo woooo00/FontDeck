@@ -72,6 +72,45 @@
     return u;
   }
 
+  /* ---------------- 样张：跟随 AI 里选中的文字 ---------------- */
+
+  var SAMPLE_CJK = "永和九年 岁在癸丑";
+  var SAMPLE_LATIN = "Aa Bb Cc 0123";
+
+  /*
+   * liveSample：Illustrator 里当前选中的文字，空串表示用默认样张。
+   *
+   * 取消选区时**不清空** —— 用户选完字就是要一直按那段字看效果，
+   * 手一松（点一下画布空白）样张全变回「永和九年」反而莫名其妙。
+   * 想恢复默认走提示条上的 ×。
+   */
+  var liveSample = "";
+  try {
+    liveSample = window.localStorage.getItem("fd.sample") || "";
+  } catch (e) {
+    liveSample = "";
+  }
+
+  function defaultSample(isCJK) {
+    return isCJK ? SAMPLE_CJK : SAMPLE_LATIN;
+  }
+
+  /* 选中文字太长时截断：中文 10 字、西文 20 字符。
+     不补省略号 —— 一补就得再占一个字宽，十来个字的样张里那三个点特别扎眼
+     （空心字体里更是三个空圈）。真要更长，展开卡片看大样张。 */
+  function clipSample(text, isCJK) {
+    var s = String(text || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "");
+    if (!s) return "";
+    var limit = isCJK ? 10 : 20;
+    if (s.length > limit) s = s.substring(0, limit);
+    return s;
+  }
+
+  function sampleFor(isCJK) {
+    var live = clipSample(liveSample, isCJK);
+    return live || defaultSample(isCJK);
+  }
+
   function fmtSize(bytes) {
     if (!bytes) return "—";
     if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + " KB";
@@ -120,6 +159,196 @@
     return wrap;
   }
 
+  /* ---------------- 样张图：进视口才渲染，404 退默认样张 ---------------- */
+
+  /*
+   * 为什么自己做延迟渲染而不是 loading="lazy"：
+   * 上面那条注释已经踩过坑 —— CEP 的 iframe 里原生懒加载经常不触发，
+   * 卡片会一直空白。这里改成自己算：把待渲染的 img 排进队列，
+   * 滚动时用 getBoundingClientRect 判断是否进入视口（上下各留 200px 余量），
+   * 进了才去请求。滚动事件本身很便宜，几十张卡片算一遍是微秒级。
+   */
+  var sampleQueue = [];
+  var flushScheduled = false;
+
+  function paintSample(img) {
+    var want = sampleFor(img.dataset.cjk === "1");
+    var stamp = want + "|" + img.dataset.size + "|" + img.dataset.width;
+    if (img.dataset.painted === stamp) return;
+    img.dataset.painted = stamp;
+    img.dataset.fellBack = "";
+    img.style.display = "";
+    var fb = img.parentNode && img.parentNode.querySelector(".sample-fallback");
+    if (fb) fb.style.display = "none";
+    img.src = previewUrl(img.dataset.faceId, want, Number(img.dataset.size), Number(img.dataset.width), "#3a3a44");
+  }
+
+  function flushSamples() {
+    flushScheduled = false;
+    var vh = window.innerHeight || 600;
+    var live = [];
+    for (var i = 0; i < sampleQueue.length; i++) {
+      var img = sampleQueue[i];
+      if (!img.isConnected) continue;
+      var r = img.getBoundingClientRect();
+      if (r.bottom > -200 && r.top < vh + 200) paintSample(img);
+      else live.push(img);
+    }
+    sampleQueue = live;
+  }
+
+  function scheduleFlush() {
+    if (flushScheduled) return;
+    flushScheduled = true;
+    requestAnimationFrame(flushSamples);
+  }
+
+  /*
+   * 一张样张图。
+   *
+   * 三级兜底，顺序很重要：
+   *   1) 用当前样张文字（选中文字优先）渲染
+   *   2) 404 → 退回这个字体自己的默认样张（西文字体渲中文必然 404，
+   *      直接显示「预览不可用」等于把整列卡片废掉）
+   *   3) 还失败 → 显示文字占位
+   */
+  function makeSample(faceId, isCJK, size, width) {
+    var wrap = document.createElement("div");
+    wrap.className = "sample-wrap";
+
+    var img = document.createElement("img");
+    img.decoding = "async";
+    img.alt = "";
+    img.className = "sample-img";
+    img.dataset.faceId = faceId;
+    img.dataset.cjk = isCJK ? "1" : "0";
+    img.dataset.size = String(size);
+    img.dataset.width = String(width);
+
+    var fb = document.createElement("span");
+    fb.className = "sample-fallback";
+    fb.textContent = "预览不可用";
+    fb.style.display = "none";
+
+    img.onerror = function () {
+      if (!img.dataset.fellBack) {
+        img.dataset.fellBack = "1";
+        img.src = previewUrl(faceId, defaultSample(isCJK), size, width, "#3a3a44");
+        return;
+      }
+      img.style.display = "none";
+      fb.style.display = "block";
+    };
+
+    wrap.appendChild(img);
+    wrap.appendChild(fb);
+    sampleQueue.push(img);
+    return wrap;
+  }
+
+  /* 样张文字变了：已画出来的全部作废，重新排队，只重画看得见的 */
+  function repaintSamples() {
+    /* 查整页而不是只查 #grid：常用区（#favGrid）用的是同一个 buildCard，
+       漏掉它就会出现「上半截还是英文样张、下半截已经跟着选字变了」。 */
+    var all = document.querySelectorAll(".sample-img");
+    for (var i = 0; i < all.length; i++) {
+      var img = all[i];
+      img.dataset.painted = "";
+      img.dataset.fellBack = "";
+      if (sampleQueue.indexOf(img) < 0) sampleQueue.push(img);
+    }
+    scheduleFlush();
+  }
+
+  /* ---------------- 样张跟随 Illustrator 选区 ---------------- */
+
+  /*
+   * Illustrator 没有「选区变化」事件（InDesign 的 afterSelectionChanged 那种
+   * 东西 AI 没有），CEP 的事件列表里也没有。所以只能定时问。
+   *
+   * 为什么放在前端轮询、而不是 JSX 里 app.scheduleTask 自检：
+   * scheduleTask 一旦跑起来就是常驻脚本，出错会反复弹 ExtendScript 错误框，
+   * 还会跟「恢复转曲」的长任务抢同一个脚本引擎。前端轮询随时能停，
+   * 面板关掉就没了，代价只是每秒一次 evalScript（在 AI 侧执行不到 1ms）。
+   */
+  var sampleBar = document.getElementById("sampleBar");
+  var sampleBarText = document.getElementById("sampleBarText");
+  var sampleBarClear = document.getElementById("sampleBarClear");
+  var samplePollTimer = null;
+  var samplePollBusy = false;
+
+  function renderSampleBar() {
+    if (!sampleBar) return;
+    var live = String(liveSample || "").trim();
+    if (!live) {
+      sampleBar.hidden = true;
+      return;
+    }
+    sampleBar.hidden = false;
+    if (sampleBarText) {
+      var cut = clipSample(live, true);
+      sampleBarText.textContent = cut;
+      sampleBar.title = live;
+    }
+  }
+
+  function setLiveSample(text) {
+    var next = String(text == null ? "" : text).replace(/\s+/g, " ").trim();
+    if (next === liveSample) return;
+    liveSample = next;
+    try {
+      if (next) window.localStorage.setItem("fd.sample", next);
+      else window.localStorage.removeItem("fd.sample");
+    } catch (e) {
+      /* 存不了不影响这次使用 */
+    }
+    renderSampleBar();
+    repaintSamples();
+  }
+
+  function pollSelection() {
+    if (samplePollBusy) return;
+    if (!isCEP) return;
+    if (document.visibilityState === "hidden") return;
+    /* 恢复转曲页跟样张无关，别白跑 */
+    if (document.body.getAttribute("data-pane") === "recover") return;
+
+    samplePollBusy = true;
+    evalJsx("fdSelectionText()", 3000)
+      .then(function (d) {
+        /*
+         * 只有真的选到文字才换样张。
+         *
+         * 反过来说：在 AI 里点一下空白、取消选区，面板**保持**上次的样张文字，
+         * 不跳回「永和九年」。用户选完一段字就是按那段字看效果，手一松全变回去
+         * 很莫名其妙。想回默认走提示条上的 ×。
+         */
+        if (d && d.ok && String(d.text || "").trim()) setLiveSample(d.text);
+      })
+      .catch(function () {
+        /* AI 忙、桥断了：这一轮跳过，下一轮再说，不打扰用户 */
+      })
+      .then(function () {
+        samplePollBusy = false;
+      });
+  }
+
+  if (sampleBarClear) {
+    sampleBarClear.addEventListener("click", function () {
+      setLiveSample("");
+    });
+  }
+  renderSampleBar();
+
+  window.addEventListener("scroll", scheduleFlush, { passive: true });
+  window.addEventListener("resize", scheduleFlush);
+
+  /* 第一次晚一点问，避开面板刚打开时 AI 那边的忙 */
+  if (isCEP) {
+    setTimeout(pollSelection, 900);
+    samplePollTimer = setInterval(pollSelection, 1000);
+  }
+
   /* ---------------- 卡片（单行列表 + 悬停预览） ---------------- */
   /*
    * 一行一个字体：上排「字体名 + 字重/分类/字重数」，下排「样张 + 徽标」。
@@ -131,7 +360,8 @@
    *   2) 高度一律走 px 过渡 —— CSS 的 100% 与 px 之间不插值，直接换会跳，
    *      所以先写起点 px、强制回流，下一帧再写终点。
    */
-  var OPEN_H = 126;
+  /* 展开高度 = 卡片 74 + 分隔线 + 44 大样张 + 文件信息行 */
+  var OPEN_H = 156;
   var openCard = null;
 
   /*
@@ -246,15 +476,23 @@
     card.setAttribute("data-id", g.id);
     card.setAttribute("data-key", g.key || "");
 
-    /* ---------- 第一行：字体名 + 属性 ---------- */
-    var main = document.createElement("div");
-    main.className = "card-main";
+    /* ---------- 主视觉：样张 ----------
+       原来是「大字写着字体名、下面一行小样张」，字都是拿这款字体渲的，
+       扫一眼其实分不清哪行是名字哪行是效果。现在反过来：
+       样张放大当主角，名字退回成一行黑体小字当标签。 */
+    var sampleBox = document.createElement("div");
+    sampleBox.className = "card-sample";
+    sampleBox.appendChild(makeSample(g.id, g.hasCJK, 34, 360));
+
+    /* ---------- 底部一行：名字 + 属性 + 徽标 ---------- */
+    var foot = document.createElement("div");
+    foot.className = "card-foot";
 
     var nameBox = document.createElement("div");
     nameBox.className = "card-name";
-    nameBox.appendChild(
-      makeImg(previewUrl(g.id, g.name, 26, 420), g.name, "name-fallback")
-    );
+    /* 名字不再用 SVG 渲：黑体字稳定、不用请求，长名字还能省一行 */
+    nameBox.textContent = g.name;
+    nameBox.title = g.name;
 
     var meta = document.createElement("div");
     meta.className = "card-meta";
@@ -266,24 +504,6 @@
     ]
       .filter(Boolean)
       .join(" · ");
-
-    main.appendChild(nameBox);
-    main.appendChild(meta);
-
-    /* ---------- 第二行：样张 + 徽标 ---------- */
-    var sub = document.createElement("div");
-    sub.className = "card-sub";
-
-    var sampleText = g.hasCJK ? "永和九年 岁在癸丑" : "Aa Bb Cc 0123";
-    var sampleBox = document.createElement("div");
-    sampleBox.className = "card-sample";
-    sampleBox.appendChild(
-      makeImg(
-        previewUrl(g.id, sampleText, 15, 420, "#6a6a76"),
-        "预览不可用",
-        "sample-fallback"
-      )
-    );
 
     var badges = [];
     if (g.isVariable) badges.push('<span class="badge var">可变</span>');
@@ -301,8 +521,9 @@
     badgeBox.className = "card-badges";
     badgeBox.innerHTML = badges.join("");
 
-    sub.appendChild(sampleBox);
-    sub.appendChild(badgeBox);
+    foot.appendChild(nameBox);
+    foot.appendChild(meta);
+    foot.appendChild(badgeBox);
 
     /* ---------- 展开后才露出来的那块 ---------- */
     var more = document.createElement("div");
@@ -310,19 +531,7 @@
 
     var bigSample = document.createElement("div");
     bigSample.className = "more-sample";
-    bigSample.appendChild(
-      makeImg(
-        previewUrl(
-          g.id,
-          g.hasCJK ? "永和九年 岁在癸丑 惠风和畅" : "Aa Bb Cc Dd Ee Ff 0123",
-          30,
-          420,
-          "#3a3a44"
-        ),
-        "预览不可用",
-        "sample-fallback"
-      )
-    );
+    bigSample.appendChild(makeSample(g.id, g.hasCJK, 44, 420));
 
     var info = document.createElement("div");
     info.className = "more-info";
@@ -333,9 +542,99 @@
     more.appendChild(bigSample);
     more.appendChild(info);
 
-    card.appendChild(main);
-    card.appendChild(sub);
+    card.appendChild(sampleBox);
+    card.appendChild(foot);
     card.appendChild(more);
+
+    /* 只要有文件可删就给入口 —— 不能只看 g.scope：
+       Arial 这种家族 scope 是 system，但底下挂着一堆用户自己装的副本，
+       用户想清掉重复副本时同样需要这个入口。 */
+    if ((g.userFiles && g.userFiles.length) || (g.systemFiles && g.systemFiles.length)) {
+      var ask = document.createElement("div");
+      ask.className = "card-ask";
+
+      var askText = document.createElement("div");
+      askText.className = "card-ask-text";
+
+      var askGo = document.createElement("button");
+      askGo.type = "button";
+      askGo.className = "card-ask-go";
+      askGo.textContent = "卸载";
+
+      var askNo = document.createElement("button");
+      askNo.type = "button";
+      askNo.className = "card-ask-no";
+      askNo.textContent = "取消";
+
+      var askRow = document.createElement("div");
+      askRow.className = "card-ask-row";
+      askRow.appendChild(askGo);
+      askRow.appendChild(askNo);
+
+      ask.appendChild(askText);
+      ask.appendChild(askRow);
+
+      var del = document.createElement("button");
+      del.type = "button";
+      del.className = "card-del";
+      del.title = "卸载 " + g.name;
+      del.textContent = "×";
+
+      var closeAsk = function () {
+        card.classList.remove("is-ask");
+        ask.style.display = "";
+      };
+
+      /*
+       * 弹出确认层，把要删的文件名一个个列出来。
+       * 华文宋体那次教训：家族里混着系统级正本和用户级副本，
+       * 只说「卸载这个字体」，用户根本不知道自己同意了什么。
+       */
+      del.addEventListener("click", function (ev) {
+        ev.stopPropagation(); /* 别穿透成「打开详情」 */
+        ev.preventDefault();
+        if (card.classList.contains("is-ask")) return;
+
+        var uf = g.userFiles || [];
+        var sf = g.systemFiles || [];
+        var all = uf.concat(sf);
+        var parts = [];
+
+        parts.push("「" + g.name + "」");
+        if (uf.length) parts.push("用户级 " + uf.length + " 个（直接删）");
+        if (sf.length) parts.push("系统级 " + sf.length + " 个（要 UAC 授权）");
+        parts.push("：" + all.slice(0, 3).join("、") + (all.length > 3 ? " 等" : ""));
+
+        var note = "";
+        if (sf.length) {
+          note =
+            "\n\n注意：删的是 C:\\Windows\\Fonts 里的文件，会弹一次 Windows 授权框；" +
+            "如果这是界面用的字体（Segoe UI、微软雅黑这类），系统文字可能变方块。";
+        }
+
+        askText.textContent = parts.join(" ") + note;
+        card.classList.add("is-ask");
+      });
+
+      askNo.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        closeAsk();
+      });
+
+      askGo.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        uninstallFamily(g, card, del);
+      });
+
+      /* 点卡片别处就该收起确认层，别让它一直盖着样张 */
+      card.addEventListener("click", function () {
+        if (card.classList.contains("is-ask")) closeAsk();
+      });
+
+      card.appendChild(ask);
+      card.appendChild(del);
+    }
+
     slot.appendChild(card);
 
     bindCardHover(card);
@@ -393,6 +692,23 @@
       state.health ||
       state.dup
     );
+  }
+
+  /**
+   * 客户端诊断日志：把 AI 侧的调用结果落一行到 data/client.log。
+   *
+   * CEP 面板里没有可用的 console，AI 调用失败时按钮文字两秒就复位，
+   * 事后完全无从查证。发一行到本地服务是最省事的留痕方式。
+   * 失败静默：诊断永远不能影响用户操作。
+   */
+  function debugLog(tag, payload) {
+    try {
+      fetch(API + "/api/debug/log", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tag: tag, payload: payload || {} }),
+      }).catch(function () {});
+    } catch (e) {}
   }
 
   /** 打点：失败静默，绝不能因为记数打断用户操作 */
@@ -703,6 +1019,8 @@
       })
       .then(function () {
         state.loading = false;
+        /* 新加进来的卡片排进了样张队列，滚动前先把视口内的画出来 */
+        scheduleFlush();
       });
   }
 
@@ -915,12 +1233,53 @@
           actions +=
             '<button class="btn primary" id="btnApply">应用到选中的文字</button>';
         }
-        if (f.installedRecordId) {
+
+        /*
+         * 一个文件里有几个字重，决定了「卸载」到底删掉什么。
+         * .ttc 集合一个文件能装十几个 face，删文件 = 这一组全没。
+         * 按钮文案必须跟着变，不能一律叫「卸载这个字体」。
+         */
+        var packN = f.fileFaceCount || 1;
+        var unLabel = packN > 1 ? "卸载整个文件" : "卸载这个字体";
+        if (f.scope === "system") unLabel += "（需授权）";
+
+        if (f.installedRecordId || f.scope === "user" || f.scope === "system") {
           actions +=
-            '<button class="btn danger" id="btnUninstall">卸载这个字体</button>';
+            '<button class="btn danger" id="btnUninstall" data-reset-label="' +
+            unLabel +
+            '">' +
+            unLabel +
+            "</button>";
         }
         if (actions) {
           html += '<div class="detail-actions">' + actions + "</div>";
+        }
+
+        if (packN > 1) {
+          var packs = (f.fileFaces || [])
+            .filter(function (x) {
+              return !x.isSelf;
+            })
+            .map(function (x) {
+              return x.subfamily;
+            })
+            .slice(0, 6);
+          html +=
+            '<div class="detail-note">这个文件是字体集合，里面还装着 ' +
+            (packN - 1) +
+            " 个字重：" +
+            esc(packs.join("、")) +
+            (f.fileFaces.length - 1 > packs.length ? " 等" : "") +
+            "。字体文件是物理单位，Windows 只能按文件装卸，所以卸载会把这一组一起删掉 —— " +
+            "想只去掉其中一个字重是做不到的。</div>";
+        }
+
+        if (f.scope === "system") {
+          html +=
+            '<div class="detail-note">这是 Windows 系统字体（C:\\Windows\\Fonts）。' +
+            "卸载时会弹一次 UAC 授权框，需要用管理员权限拿到文件所有权再删。" +
+            "删之前会先把文件备份到 FontDeck 目录。如果这是界面字体（Segoe UI、微软雅黑等），" +
+            "删掉后系统文字可能变方块，谨慎操作。</div>";
         }
 
         html += row("家族名（英）", f.family);
@@ -1015,9 +1374,15 @@
         }
 
         var unBtn = document.getElementById("btnUninstall");
-        if (unBtn && f.installedRecordId) {
+        if (unBtn) {
           unBtn.addEventListener("click", function () {
-            uninstallRecord(f.installedRecordId, unBtn);
+            uninstallRecord(
+              f.installedRecordId,
+              unBtn,
+              f.filePath,
+              f.scope === "system",
+              f.fileFaceCount || 1
+            );
           });
         }
       })
@@ -1033,16 +1398,37 @@
     btn.disabled = true;
     btn.textContent = "应用中…";
     var safe = String(psName).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    var t0 = Date.now();
 
     /* 走 evalJsx 而不是直接碰 __adobe_cep__：iframe 里直调回调回不来 */
     evalJsx('fdApplyFont("' + safe + '")', 30000)
       .then(function (o) {
-        btn.textContent = o && o.ok ? "已应用到 " + o.changed + " 处" : (o && o.error) || "失败";
+        btn.textContent = o && o.ok
+          ? "已应用到 " + o.changed + " 处" + (o.failed ? "，" + o.failed + " 处失败" : "")
+          : (o && o.error) || "失败";
+        debugLog("apply", {
+          ps: psName,
+          ms: Date.now() - t0,
+          ok: !!(o && o.ok),
+          changed: o && o.changed,
+          failed: o && o.failed,
+          error: o && o.error,
+          firstError: o && o.firstError,
+          applied: o && o.applied
+        });
+        /* 失败也弹一下：按钮文字 2 秒就复位，用户根本来不及看清原因 */
+        if (o && !o.ok) toast((o.error || "应用失败") + "（" + psName + "）", true);
         /* 真正把字体应用到画布上 —— 这是「常用」里最重的一票 */
         if (o && o.ok) hitUsage(psName, 3);
       })
       .catch(function (e) {
         btn.textContent = "失败：" + (e.message || e);
+        debugLog("apply-error", {
+          ps: psName,
+          ms: Date.now() - t0,
+          error: String((e && e.message) || e)
+        });
+        toast("应用失败：" + ((e && e.message) || e), true);
       })
       .then(function () {
         btn.disabled = false;
@@ -1066,58 +1452,460 @@
     }, 3800);
   }
 
-  function afterInstall(d) {
-    if (d && d.ok) {
-      var names = (d.record && d.record.faces ? d.record.faces : [])
-        .map(function (f) {
-          return f.family;
-        })
-        .filter(function (v, i, a) {
-          return a.indexOf(v) === i;
-        })
-        .join(" / ");
-      toast("已安装：" + (names || d.record.fileName));
-      state.q = "";
-      searchEl.value = "";
-      load(true);
-    } else {
-      toast((d && d.error) || "安装失败", true);
+  /*
+   * 安装：先预览，再批量装。
+   *
+   * 以前是「拖进来直接装」，问题有三个：装完才知道重名被拒；一个 .ttc 里
+   * 装了哪些字重没人知道；多个文件按固定 1.5 秒延时排队，看不出装到第几个。
+   * 现在先调 /api/inspect 把每个文件的家族/字重/体积/是否撞名摆出来，
+   * 用户点一次「安装」后逐个装，逐条更新状态，最后统一刷一次列表。
+   */
+  var insMask = document.getElementById("insMask");
+  var insList = document.getElementById("insList");
+  var insGo = document.getElementById("insGo");
+  var insCancel = document.getElementById("insCancel");
+  var insSub = document.getElementById("insSub");
+  var insBar = document.getElementById("insBar");
+  var insProgress = document.getElementById("insProgress");
+
+  var insRows = [];
+  var insBusy = false;
+
+  var INS_STATE = {
+    pending: "待解析",
+    parsing: "解析中…",
+    ready: "可安装",
+    conflict: "同名已存在",
+    installing: "安装中…",
+    done: "已安装",
+    failed: "安装失败",
+  };
+
+  function insClose() {
+    if (insBusy) return;
+    insMask.classList.remove("is-on");
+    insMask.hidden = true;
+    insRows = [];
+    insList.innerHTML = "";
+    insSub.textContent = "";
+    insProgress.hidden = true;
+  }
+
+  function insOpen(rows) {
+    insRows = rows;
+    insBusy = false;
+    insMask.hidden = false;
+    requestAnimationFrame(function () {
+      insMask.classList.add("is-on");
+    });
+    insProgress.hidden = true;
+    insBar.style.width = "0%";
+    insRender();
+    insInspectAll();
+  }
+
+  function insCounts() {
+    var c = { ready: 0, done: 0, failed: 0, parsing: 0, conflict: 0 };
+    for (var i = 0; i < insRows.length; i++) {
+      var s = insRows[i].status;
+      if (c[s] !== undefined) c[s]++;
     }
+    return c;
   }
 
-  function installByPath(p) {
-    toast("正在安装…");
-    fetch(API + "/api/install", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: p }),
-    })
-      .then(function (r) {
-        return r.json();
-      })
-      .then(afterInstall)
-      .catch(function (e) {
-        toast("安装失败：" + e.message, true);
+  function insMeta(row) {
+    var info = row.info;
+    /*
+     * 先看 row.error：请求本身就没成功时（服务重启、连接被拒、响应不是 JSON），
+     * info 压根不存在，以前这里会退化成一个「—」，用户完全看不出发生了什么。
+     */
+    if (row.error) return esc(row.error);
+    if (!info) return esc(fmtSize(row.size));
+    if (!info.ok) {
+      var msg = info.error || "解析失败";
+      /* 友好文案已经说清楚了就不带底层异常；说不清的才把原文附上，方便排查 */
+      if (info.detail && msg === "读不出字体信息") {
+        msg += "（" + String(info.detail).slice(0, 60) + "）";
+      }
+      return esc(msg);
+    }
+
+    /* 同一文件里的多款字体通常同族不同字重，取前三个家族名去重后展示 */
+    var names = [];
+    for (var i = 0; i < info.faces.length && i < 4; i++) {
+      var f = info.faces[i];
+      var n = f.familyZh && f.familyZh !== f.family ? f.familyZh : f.family;
+      if (n && names.indexOf(n) < 0) names.push(n);
+    }
+    var parts = [names.join(" / ") || info.fileName];
+    if (info.faces.length > 1) parts.push(info.faces.length + " 个字形");
+    parts.push(fmtSize(info.fileSize));
+    return esc(parts.join(" · "));
+  }
+
+  function insStateText(row) {
+    /* 失败原因已经写在 meta 那行了，这里只给一句结论，别两行重复同一句话 */
+    if (row.status === "failed") {
+      /*
+       * 解析阶段就挂的（文件读不了、接口没通）和真去装却装失败的，
+       * 是两种完全不同的事。以前一律写「未安装」，用户会以为是安装环节出问题，
+       * 其实是文件根本没读进来。
+       */
+      return row.failKind === "inspect" ? "不可安装" : "安装失败";
+    }
+    if (row.status === "conflict" && row.conflicts && row.conflicts.length) {
+      /*
+       * 字体名上面那行已经写了，这里再重复一遍只会被省略号截掉。
+       * 说结论就够了：系统里已经有同名字体，所以不装。
+       */
+      return row.conflicts.length > 1
+        ? "系统已有 " + row.conflicts.length + " 款"
+        : "系统已有";
+    }
+    return INS_STATE[row.status] || row.status;
+  }
+
+  function insRender() {
+    var html = "";
+    for (var i = 0; i < insRows.length; i++) {
+      var r = insRows[i];
+      html +=
+        '<div class="ins-row is-' +
+        esc(r.status) +
+        '">' +
+        '<div class="ins-row-main">' +
+        '<div class="ins-name">' +
+        esc(r.name) +
+        "</div>" +
+        '<div class="ins-meta">' +
+        insMeta(r) +
+        "</div>" +
+        "</div>" +
+        '<div class="ins-state">' +
+        '<span class="ins-state-text">' +
+        esc(insStateText(r)) +
+        "</span>" +
+        /* 失败的行给一个就地重试：服务刚好在重启、U 盘刚插上，重来一次就好，
+           不然用户只能取消再整批重选 */
+        (r.status === "failed"
+          ? '<button type="button" class="ins-retry" data-ins-retry="' +
+            i +
+            '">重试</button>'
+          : "") +
+        "</div>" +
+        "</div>";
+    }
+    insList.innerHTML = html;
+
+    var c = insCounts();
+    if (insBusy) {
+      insSub.textContent = "正在安装…";
+    } else if (c.parsing) {
+      insSub.textContent = "正在解析 " + c.parsing + " 个文件…";
+    } else if (!insRows.length) {
+      insSub.textContent = "";
+    } else {
+      var parts = ["共 " + insRows.length + " 个文件"];
+      if (c.ready) parts.push("可安装 " + c.ready);
+      if (c.done) parts.push("已装 " + c.done);
+      if (c.failed) parts.push("失败 " + c.failed);
+      if (c.conflict) parts.push("同名跳过 " + c.conflict);
+      insSub.textContent = parts.join(" · ");
+    }
+
+    insGo.disabled = insBusy || c.parsing > 0 || c.ready === 0;
+    insGo.textContent = insBusy
+      ? "安装中…"
+      : c.ready
+      ? "安装 " + c.ready + " 个"
+      : "安装";
+    insCancel.disabled = insBusy;
+  }
+
+  /* 统一解包：非 JSON 响应也要能说出 HTTP 状态，别只留一句 "Unexpected token" */
+  function insFetchJson(url, init) {
+    return fetch(url, init).then(function (r) {
+      return r.text().then(function (t) {
+        var d = null;
+        try {
+          d = JSON.parse(t);
+        } catch (e) {
+          d = null;
+        }
+        if (!d) throw new Error("接口返回异常（HTTP " + r.status + "）");
+        return d;
       });
+    });
   }
 
-  function installByFile(file) {
-    toast("正在上传 " + file.name + "…");
-    fetch(API + "/api/install-raw", {
+  /* 已经是给用户看的话，就不要再套一层「预览失败：」 */
+  function insFail(msg) {
+    var e = new Error(msg);
+    e.friendly = true;
+    return e;
+  }
+
+  function insInspect(row) {
+    if (row.path) {
+      return insFetchJson(API + "/api/inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: row.path }),
+      });
+    }
+    /*
+     * 0 字节就别发了：Chromium 在发请求之前就会拒掉，抛出来的只有一句
+     * Failed to fetch，服务端连日志都没有，用户完全无从下手。
+     */
+    if (!row.file || !row.file.size) {
+      return Promise.reject(
+        insFail(
+          "这个文件读进来是空的（0 字节），浏览器没拿到内容。" +
+            "点右上角「+」从文件对话框选一次，或者先把文件复制到桌面再拖。"
+        )
+      );
+    }
+    return insFetchJson(API + "/api/inspect-raw", {
       method: "POST",
       headers: {
         "Content-Type": "application/octet-stream",
-        "X-Filename": encodeURIComponent(file.name),
+        "X-Filename": encodeURIComponent(row.name),
       },
-      body: file,
-    })
-      .then(function (r) {
-        return r.json();
+      body: row.file,
+    });
+  }
+
+  /* 解析结果 → 行状态。首次解析和「重试」共用一份判断，免得两边慢慢走偏 */
+  function insApplyInspect(row, d) {
+    row.info = d;
+    row.failKind = "";
+    if (!d || !d.ok) {
+      row.status = "failed";
+      row.failKind = "inspect";
+      row.error = (d && d.error) || "解析失败";
+    } else if (d.conflicts && d.conflicts.length) {
+      row.status = "conflict";
+      row.conflicts = d.conflicts;
+    } else {
+      row.status = "ready";
+    }
+  }
+
+  function insApplyInspectError(row, e) {
+    var raw = e && e.message ? e.message : String(e);
+    row.status = "failed";
+    row.failKind = "inspect";
+    row.error = e && e.friendly ? raw : "预览失败：" + raw;
+    /* 这种情况 info 是空的，必须把请求原貌记下来，不然查不出为什么 */
+    debugLog("inspect-catch", {
+      name: row.name,
+      mode: row.path ? "path" : "file",
+      path: row.path || "",
+      size: row.size,
+      hasFile: !!row.file,
+      fileType: row.file ? String(row.file.type || "") : "",
+      error: row.error,
+    });
+  }
+
+  function insReprobe(row) {
+    if (insBusy || !row || row.status === "parsing") return;
+    row.status = "parsing";
+    row.error = "";
+    row.info = null;
+    row.conflicts = null;
+    insRender();
+    insInspect(row)
+      .then(function (d) {
+        insApplyInspect(row, d);
       })
-      .then(afterInstall)
       .catch(function (e) {
-        toast("安装失败：" + e.message, true);
+        insApplyInspectError(row, e);
+      })
+      .then(function () {
+        insRender();
       });
+  }
+
+  /* 串行解析：字体文件动辄十几 MB，同时发几个只会在本机互相抢磁盘 */
+  function insInspectAll() {
+    var i = 0;
+    function next() {
+      if (i >= insRows.length) {
+        insRender();
+        return;
+      }
+      var row = insRows[i++];
+      row.status = "parsing";
+      insRender();
+      insInspect(row)
+        .then(function (d) {
+          insApplyInspect(row, d);
+        })
+        .catch(function (e) {
+          insApplyInspectError(row, e);
+        })
+        .then(function () {
+          insRender();
+          setTimeout(next, 0);
+        });
+    }
+    next();
+  }
+
+  function insInstall(row) {
+    if (row.path) {
+      return insFetchJson(API + "/api/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: row.path }),
+      });
+    }
+    return insFetchJson(API + "/api/install-raw", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Filename": encodeURIComponent(row.name),
+      },
+      body: row.file,
+    });
+  }
+
+  function insRun() {
+    if (insBusy) return;
+    var todo = [];
+    for (var i = 0; i < insRows.length; i++) {
+      if (insRows[i].status === "ready") todo.push(insRows[i]);
+    }
+    if (!todo.length) return;
+
+    insBusy = true;
+    insProgress.hidden = false;
+    insBar.style.width = "0%";
+    insRender();
+
+    var at = 0;
+    var ok = 0;
+    var fail = 0;
+
+    function step() {
+      if (at >= todo.length) {
+        insBusy = false;
+        insRender();
+        toast(
+          "已安装 " + ok + " 个字体" + (fail ? "，" + fail + " 个失败" : "") +
+            /* 这句是必须的：装完字体 AI 的字体菜单不会自己刷新，用户会以为没装上 */
+            (ok ? "。字体菜单里还没出现的话，完全退出 Illustrator 再打开" : ""),
+          ok === 0 && fail > 0
+        );
+        /* 装完刷一次列表就够了：以前每个文件都刷一次，十来个文件会连刷十次 */
+        if (ok) load(true);
+        return;
+      }
+
+      var row = todo[at];
+      row.status = "installing";
+      insRender();
+
+      insInstall(row)
+        .then(function (d) {
+          if (d && d.ok) {
+            row.status = "done";
+            ok++;
+          } else {
+            row.status = "failed";
+            row.failKind = "install";
+            row.error = (d && d.error) || "安装失败";
+            fail++;
+          }
+        })
+        .catch(function (e) {
+          row.status = "failed";
+          row.failKind = "install";
+          row.error = "安装失败：" + (e.message || String(e));
+          fail++;
+          debugLog("install-catch", {
+            name: row.name,
+            mode: row.path ? "path" : "file",
+            path: row.path || "",
+            error: row.error,
+          });
+        })
+        .then(function () {
+          at++;
+          insBar.style.width = Math.round((at / todo.length) * 100) + "%";
+          insRender();
+          setTimeout(step, 80);
+        });
+    }
+    step();
+  }
+
+  insGo.addEventListener("click", insRun);
+  insCancel.addEventListener("click", insClose);
+  /* 行是每次重绘重建的，所以用事件委托，不能逐行绑定 */
+  insList.addEventListener("click", function (e) {
+    var el = e.target;
+    while (el && el !== insList && !el.getAttribute("data-ins-retry")) {
+      el = el.parentNode;
+    }
+    if (!el || el === insList) return;
+    var at = Number(el.getAttribute("data-ins-retry"));
+    if (isFinite(at) && insRows[at]) insReprobe(insRows[at]);
+  });
+  insMask.addEventListener("click", function (e) {
+    if (e.target === insMask) insClose();
+  });
+
+  /*
+   * 把选中的文件/路径转成预览列表。
+   *
+   * 拖进来的文件优先用它的真实路径。CEP 的 Chromium 会给 File 对象带上
+   * file.path，有它就让服务端直接读本地文件：既不复制几十 MB 的字体，
+   * 也绕开了「浏览器没拿到文件内容」这一类问题 —— 从 C:\Windows\Fonts
+   * 这种受保护目录拖出来的 File，size 常常是 0，fetch 在发请求之前就报
+   * Failed to fetch，连服务端日志都不会留下一条。
+   */
+  function insOpenWithFiles(files) {
+    var rows = [];
+    for (var i = 0; i < files.length; i++) {
+      var f = files[i];
+      if (!/\.(ttf|otf|ttc|otc)$/i.test(f.name)) continue;
+      var p = "";
+      try {
+        p = String(f.path || "");
+      } catch (e) {
+        p = "";
+      }
+      rows.push({
+        file: p ? null : f,
+        path: p,
+        name: f.name,
+        size: f.size,
+        status: "pending",
+      });
+    }
+    if (!rows.length) {
+      toast("拖进来的不是字体文件（支持 ttf / otf / ttc / otc）", true);
+      return;
+    }
+    insOpen(rows);
+  }
+
+  function insOpenWithPaths(paths) {
+    var rows = [];
+    for (var i = 0; i < paths.length; i++) {
+      var p = String(paths[i] || "");
+      if (!p) continue;
+      var nm = p.split(/[\\/]/).pop() || p;
+      if (!/\.(ttf|otf|ttc|otc)$/i.test(nm)) continue;
+      rows.push({ path: p, name: nm, status: "pending" });
+    }
+    if (!rows.length) {
+      toast("没有可安装的字体文件", true);
+      return;
+    }
+    insOpen(rows);
   }
 
   function pickFonts() {
@@ -1128,14 +1916,14 @@
       typeof window.cep.fs.showOpenDialog === "function"
     ) {
       var r = window.cep.fs.showOpenDialog(
+        true,
         false,
-        false,
-        "选择要安装的字体",
+        "选择要安装的字体（可多选）",
         "",
         ["ttf", "otf", "ttc", "otc"]
       );
       if (r && r.err === 0 && r.data && r.data.length) {
-        installByPath(r.data[0]);
+        insOpenWithPaths(r.data);
       }
       return;
     }
@@ -1148,12 +1936,7 @@
     input.onchange = function () {
       var files = input.files;
       if (!files || !files.length) return;
-      var i = 0;
-      (function next() {
-        if (i >= files.length) return;
-        installByFile(files[i++]);
-        setTimeout(next, 1500);
-      })();
+      insOpenWithFiles(files);
     };
     input.click();
   }
@@ -1191,61 +1974,125 @@
     var files = e.dataTransfer && e.dataTransfer.files;
     if (!files || !files.length) return;
 
-    var list = [];
-    for (var i = 0; i < files.length; i++) {
-      if (/\.(ttf|otf|ttc|otc)$/i.test(files[i].name)) list.push(files[i]);
-    }
-    if (!list.length) {
-      toast("拖进来的不是字体文件（支持 ttf / otf / ttc / otc）", true);
-      return;
-    }
-
-    var j = 0;
-    (function next() {
-      if (j >= list.length) return;
-      installByFile(list[j++]);
-      setTimeout(next, 1500);
-    })();
+    /* 不再「拖进来直接装」：先出预览，确认了再装（见 insOpen） */
+    insOpenWithFiles(files);
   });
 
-  function uninstallRecord(recordId, btn) {
-    if (!btn.getAttribute("data-confirm")) {
-      btn.setAttribute("data-confirm", "1");
-      btn.textContent = "再点一次确认卸载";
-      setTimeout(function () {
-        if (btn.getAttribute("data-confirm")) {
-          btn.removeAttribute("data-confirm");
-          btn.textContent = "卸载这个字体";
-        }
-      }, 4500);
+  /*
+   * 卸载的二次确认：第一次点变成「确认卸载」，5 秒内再点才真卸。
+   * 不用 window.confirm —— CEP 里它会卡住整个面板线程。
+   */
+  function armUninstall(btn, run) {
+    if (btn.getAttribute("data-armed")) {
+      btn.removeAttribute("data-armed");
+      btn.classList.remove("is-armed");
+      clearTimeout(btn.__fdArm);
+      run();
       return;
     }
+    btn.__fdLabel = btn.__fdLabel || btn.textContent;
+    btn.setAttribute("data-armed", "1");
+    btn.classList.add("is-armed");
+    btn.textContent = "确认卸载";
+    clearTimeout(btn.__fdArm);
+    btn.__fdArm = setTimeout(function () {
+      if (!btn.getAttribute("data-armed")) return;
+      btn.removeAttribute("data-armed");
+      btn.classList.remove("is-armed");
+      btn.textContent = btn.__fdLabel;
+    }, 5000);
+  }
 
-    btn.disabled = true;
-    btn.textContent = "卸载中…";
+  function unarmUninstall(btn) {
+    btn.removeAttribute("data-armed");
+    btn.classList.remove("is-armed");
+    clearTimeout(btn.__fdArm);
+    btn.textContent =
+      btn.getAttribute("data-reset-label") || btn.__fdLabel || "卸载这个字体";
+  }
+
+  /* 卡片上的 × 已带确认层，这里只负责真的发请求 */
+  function uninstallFamily(g, card, btn) {
+    if (btn.getAttribute("data-busy")) return;
+    btn.setAttribute("data-busy", "1");
+    btn.textContent = "…";
+
     fetch(API + "/api/uninstall", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: recordId }),
+      body: JSON.stringify({ family: g.key }),
     })
       .then(function (r) {
         return r.json();
       })
       .then(function (d) {
         if (d.ok) {
-          toast("已卸载，文件已移到备份目录，可还原");
+          var n = (d.done || []).length;
+          var skip = d.skipped > 0 ? "（另有 " + d.skipped + " 个系统级字重没动）" : "";
+          toast("已卸载「" + g.name + "」" + n + " 个文件，已移到备份目录，可还原" + skip);
+          /* 先把卡片收掉，避免等列表重载时它还杵在那儿 */
+          var slot = card.parentNode;
+          if (slot) slot.remove();
+          load(true);
+        } else {
+          btn.removeAttribute("data-busy");
+          btn.textContent = "×";
+          card.classList.remove("is-ask");
+          toast(d.error || "卸载失败", true);
+        }
+      })
+      .catch(function (e) {
+        btn.removeAttribute("data-busy");
+        btn.textContent = "×";
+        card.classList.remove("is-ask");
+        toast("卸载失败：" + e.message, true);
+      });
+  }
+
+  function uninstallRecord(recordId, btn, path, isSystem, packN) {
+    if (!btn.getAttribute("data-armed")) {
+      armUninstall(btn, function () {
+        uninstallRecord(recordId, btn, path, isSystem, packN);
+      });
+      /* 第一次点：把「会连带删掉几个字重」说在按钮上 */
+      if ((packN || 1) > 1 && btn.getAttribute("data-armed")) {
+        btn.textContent = "确认卸载 " + packN + " 个字重";
+      }
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = isSystem ? "等 UAC 授权…" : "卸载中…";
+    fetch(API + "/api/uninstall", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(recordId ? { id: recordId } : { path: path }),
+    })
+      .then(function (r) {
+        return r.json();
+      })
+      .then(function (d) {
+        if (d.ok) {
+          /* 字体确实卸掉了，但台账没写成时要老实说出来，不能只报「成功」 */
+          var extra =
+            (packN || 1) > 1 ? "（连同另外 " + (packN - 1) + " 个字重）" : "";
+          toast(
+            d.warning
+              ? "已卸载" + extra + "，但" + d.warning
+              : "已卸载" + extra + "，文件已移到备份目录，可还原",
+            !!d.warning
+          );
           closeDrawer();
           load(true);
         } else {
           btn.disabled = false;
-          btn.removeAttribute("data-confirm");
-          btn.textContent = "卸载这个字体";
+          unarmUninstall(btn);
           toast(d.error || "卸载失败", true);
         }
       })
       .catch(function (e) {
         btn.disabled = false;
-        btn.textContent = "卸载这个字体";
+        unarmUninstall(btn);
         toast("卸载失败：" + e.message, true);
       });
   }
