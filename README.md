@@ -35,6 +35,15 @@ docs/           工程记录
 - **转曲识别不导出图片**：让 Illustrator 导出 PNG 会卡住 UI 线程、evalScript
   回调不返回。改成回传路径几何，服务端自己渲染。
 
+## 安装（给别人用）
+
+到 [Releases](https://github.com/woooo00/FontDeck/releases/latest) 下载 **`FontDeck-Setup.exe`**，
+双击，等它自己下完装好，然后完全退出 Illustrator 再打开，`窗口 → 扩展功能 → FontDeck`。
+
+安装器是 .NET Framework 4.8 的单文件程序（Win10/11 自带），机器上不需要 Node / Python；
+运行时（约 400 MB）由它自己铺到 `%LOCALAPPDATA%\FontDeck\runtime`，只下一次，以后升级复用。
+下载走 GitHub 加速镜像，装完会用 Release 里的 sha256 校验包，失败会告诉你日志在哪。
+
 ## 开发环境跑起来
 
 需要：Node 22、Python 3.13（带 `rapidocr-onnxruntime`、`opencv-python`、
