@@ -13,6 +13,9 @@ data/
 # 打包产物：几百 MB，只存在于本机和 Release asset 里
 build/
 
+# 安装器的编译产物（源码在 tools/installer，用 build.cmd 重建）
+tools/installer/*.exe
+
 # 隔离安装测试目录（模拟"别人的机器"）
 _iso*/
 

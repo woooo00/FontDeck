@@ -3,7 +3,7 @@
 > 这份文件是给**接手继续改写的人 / AI** 的第一入口。先读完这一页，再看 `README.md`（架构）、
 > `docs/progress.md`（完整开发史）、`docs/update.md`（自动更新机制）。
 >
-> 交接快照：2026-12-04。当前线上版本 **v1.1.7**（GitHub Release 已发布）。
+> 交接快照：2026-12-05。当前线上版本 **v1.1.8**（GitHub Release 已发布，含一键安装器 `FontDeck-Setup.exe`）。
 
 ---
 
@@ -161,7 +161,8 @@ match 请求参数在 `%LOCALAPPDATA%\FontDeck\recover\match-request.log`（含 
 
 ## 5. 当前状态与已知问题
 
-- 线上版本 **v1.1.7**，2026-12-04 发布（`gh release view v1.1.7 -R woooo00/FontDeck`）
+- 线上版本 **v1.1.8**，2026-12-05 发布（`gh release view v1.1.8 -R woooo00/FontDeck`）；
+  资产含 `FontDeck-Setup.exe` 一键安装器（源码 `tools/installer/`，`build.cmd` 重编译）
 - **竖排文字恢复整体仍偏右约 1pt**：已用列中心对齐改善，但没彻底修。用户明确说「算了就这样吧」，
   所以**不要主动再动**，除非用户重新提出
 - 未知：其他 AI 版本（老 CEP 内核）的实际兼容性只在推理+无头浏览器层面验证过，

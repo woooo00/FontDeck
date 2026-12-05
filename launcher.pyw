@@ -26,7 +26,28 @@ import time
 
 # 开发机上 node 不在 PATH 里（是工具链自带的），留一条兜底。
 # 安装版机器上没有这个路径，会自然落到系统 PATH 的 node。
-DEV_NODE = r"C:\Users\6\.workbuddy\binaries\node\versions\22.22.2-6\node.exe"
+#
+# 版本号目录必须扫，不能写死：工具链升级时整个 versions\<ver> 会被换掉
+# （2026-12-05 就是 22.22.2-6 被删、22.23.4-6 顶上，写死的路径失效，面板
+# 开机后一直停在「服务没能自动启动」）。这里取 mtime 最新的那个。
+DEV_NODE_BASE = os.path.join(
+    os.path.expanduser("~"), ".workbuddy", "binaries", "node", "versions"
+)
+
+
+def dev_node():
+    try:
+        found = []
+        for name in os.listdir(DEV_NODE_BASE):
+            p = os.path.join(DEV_NODE_BASE, name, "node.exe")
+            if os.path.isfile(p):
+                found.append((os.path.getmtime(p), p))
+        if found:
+            found.sort()
+            return found[-1][1]
+    except OSError:
+        pass
+    return None
 
 
 def find_root():
@@ -53,7 +74,7 @@ def find_node(root):
         os.environ.get("FONTDECK_NODE"),
         os.path.join(root, "runtime", "node", "node.exe"),
         os.path.join(root, "..", "..", "runtime", "node", "node.exe"),
-        DEV_NODE,
+        dev_node(),
     ):
         if cand and os.path.isfile(cand):
             return os.path.normpath(cand)
@@ -153,17 +174,32 @@ def prune_debug_images():
                 pass
 
 
+def note(msg):
+    """把失败原因留下来。
+
+    pythonw 是没有 stderr 的 GUI 程序，面板又是 stdio:"ignore" 拉起的 ——
+    这里写 sys.stderr 等于扔进黑洞。2026-12-05 面板只显示「服务没响应」，
+    真正的原因（missing node runtime: node）一行都没留下，只能靠 CDP
+    手动复现才挖出来。所以同时写 service.log。
+    """
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write("[launcher] %s\n" % msg)
+    except OSError:
+        pass
+    if sys.stderr:
+        sys.stderr.write(msg + "\n")
+
+
 def main():
     # NODE_EXE 可能是 "node"（走系统 PATH），不能拿 os.path.exists 判断
     node_ok = os.path.isfile(NODE_EXE) or shutil.which(NODE_EXE) is not None
     if not node_ok:
-        if sys.stderr:
-            sys.stderr.write("missing node runtime: %s\n" % NODE_EXE)
+        note("missing node runtime: %s" % NODE_EXE)
         return 1
     for path in (TSX, ENTRY):
         if not os.path.exists(path):
-            if sys.stderr:
-                sys.stderr.write("missing: %s\n" % path)
+            note("missing: %s" % path)
             return 1
 
     os.makedirs(os.path.dirname(LOG), exist_ok=True)

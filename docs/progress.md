@@ -1,5 +1,126 @@
 # FontDeck 进度
 
+## 开机后停在「服务没能自动启动」：node 目录被工具链换掉（2026-12-05）
+
+今天开机，面板一直停在错误页：Node 运行时可用、启动器就绪、**已静默调用但服务没响应**。
+
+### 根因
+
+工具链当天 09:07 把 node 从 `versions\22.22.2-6` 升到 `versions\22.23.4-6`，旧目录整个被删。
+`launcher.pyw` 里的 `DEV_NODE` 写死了 `22.22.2-6\...\node.exe`，于是：
+
+```
+find_node() → 三个候选全部不存在 → 返回 "node"
+main()      → shutil.which("node") 在 CEP 的 PATH 里也是 None
+            → note("missing node runtime: node") → return 1
+```
+
+启动器 0.1 秒就退出，面板只能反复轮询到超时。
+
+**为什么一开始查不出来**：面板用 `stdio: "ignore"` 拉起启动器，pythonw 又没有 stderr，
+这句 `missing node runtime` 扔进黑洞 —— `service.log` 零增长，面板只报「没响应」。
+最后靠 CDP 在顶层页面手动 spawn 一次、把 stdout/stderr 接成 pipe 才拿到原文
+（`data/spawn-stderr.log`）。`data/boot-diag.json` 里的 `spawned: true / reachable: false`
+只能说明「调用过」，不能说明「为什么没起来」。
+
+### 修复
+
+- `launcher.pyw`：`DEV_NODE` 常量改成 `dev_node()`，扫 `~/.workbuddy/binaries/node/versions/*`
+  按 mtime 取最新那个；版本号不再出现在代码里。
+- `launcher.pyw`：新增 `note()`，失败原因同时写 `service.log`（带 `[launcher]` 前缀）。
+  实测 `[launcher] missing node runtime: ...` 能落盘。
+- `scripts/build-release.py`：`NODE_DIR` / `PY_BASE` 是同一类硬编码，一并改成 `_latest_dir()`
+  扫最新。不改的话下次打包会直接挂（打包脚本正是靠这两个路径取 node / python 运行时）。
+
+### 连带发现：三个 Arial 字重成了孤儿
+
+`service.log` 里留着 12-04 17:44 的三条失败：
+
+```
+[uninstall] ...arialbd-a3f5a9f57339.ttf 失败：这个字体正被别的程序占用...
+（同样 ariali-4ea08a3797eb.ttf、arial-eec8b634e59c.ttf）
+```
+
+旧逻辑是「先摘登记 → 再删文件」，文件被 Illustrator 占用时删除失败，
+登记却已经没了 —— 文件还在字体目录里，系统不认识它，重启后这三个字重直接从 AI 里消失。
+实测 HKCU 登记 310 → 307，正好三条。
+
+修了两件事：
+
+1. **顺序反过来**：先 `removeFontResource` → `rename` 到备份 → 成功后才摘登记。
+   rename 失败（EBUSY/EPERM/EACCES）时把会话挂载补回去，返回「什么都没改」。
+   `scripts/probe-uninstall-adopt.ts` 7 项断言仍全过。
+2. `scripts/fix-orphan-font-registry.ts`（新）补回登记：`Arial Bold` / `Arial Italic` 两条成功，
+   HKCU 回到 309。第三条 `arial-eec8b634e59c.ttf` 是 Arial Regular 的副本，
+   注册名 `Arial (TrueType)` 与 HKLM 的系统 Arial 冲突，写进去会被系统清掉 ——
+   这个文件本来就不生效，不需要补。
+
+### 验证
+
+- CEP 里 spawn 启动器：`EXIT code=0`，端口 47615 起来，`face=780`
+- 面板刷新后正常显示 v1.1.7 字体列表（截图 `data/after-bootfix.png`）
+- `python -m py_compile launcher.pyw` 通过；`tsc --noEmit` 0 错
+
+### 后续
+
+这两处改动已随 1.1.8 打包发布（见下一节）。
+
+---
+
+## 发版 1.1.8 + 一键安装器（2026-12-05）
+
+用户要求「修复这些问题，然后做一个安装器 .exe，一键装、自动下最新版」。
+
+### 发版
+
+- `package.json` 1.1.7 → **1.1.8**，`apps/cep/CSXS/manifest.xml` 三处同步。
+- `scripts/build-release.py` 跑通（顺带证明动态 node/python 路径有效）：完整包 150 MB、增量包 17 MB。
+- Release：https://github.com/woooo00/FontDeck/releases/tag/v1.1.8
+- 资产三个：`FontDeck-1.1.8.zip`、`FontDeck-1.1.8-update.zip`、**`FontDeck-Setup.exe`**（23 KB）。
+
+### 安装器
+
+`tools/installer/FontDeckSetup.cs`，用系统自带 `csc.exe`（.NET Framework 4.8）编译成单文件
+winexe，机器上不需要 Node / Python / 任何 SDK —— 装完之后才由包里的 runtime 干活。
+`tools/installer/build.cmd` 一键重编译。
+
+做的事：GitHub API 取 latest → 下载 → sha256 校验 → 解压 → 铺 runtime / app / panel →
+写 `current` 指针 → 写 CEP `PlayerDebugMode`（CSXS 9-13）→ 停掉占用 47615 的旧服务。
+命令行支持 `--zip <路径>`（离线）和 `--version x.y.z`。
+
+**两个自己踩出来的坑：**
+
+1. `--zip` 离线安装时报「值不能为 null」，`%LOCALAPPDATA%\FontDeck\app` 都没建出来。
+   原因是版本号只从 Release 信息里取，离线时是空串，一路传进 `Path.Combine` 变 null。
+   改成**一律以包内 `VERSION` 为准**。
+2. 覆盖安装时旧服务正跑在 `app\<版本>\` 里，文件被锁。原来是「原地递归删旧目录 → 铺新版」，
+   删到锁文件就抛异常 —— 旧版本被删掉一半，`current` 还指着这个空壳，面板直接废。
+   改成：**先停服务并等端口释放 → 旧目录改名为 `.old-HHmmss` → 铺新版 → 成功后才删 `.old`**；
+   铺失败就把旧目录挪回来。删不动时给一句人话（让用户完全退出 Illustrator）。
+
+**下载提速**：直连 GitHub Releases 实测只有 78 KB/s，150 MB 要下四十分钟。改成先探测几个源、
+从快的那里用 4 线程分段下（Range）：`gh-proxy.com` / `ghfast.top` / 直连兜底，
+探测 1.5 秒低于 120 KB/s 就换下一个。实测 ghfast.top 4 线程约 **2.5 MB/s，150 MB 约 1 分钟**。
+镜像内容不可信，所以下载完必须过 sha256 校验。
+
+安装器日志同时写 `%TEMP%\FontDeckSetup\setup.log`，失败时界面直接告诉用户这个路径。
+
+### 验证
+
+- `--zip` 离线装：失败 → 修 → 成功，`app\1.1.8` 893 文件、`panel` 7 文件、`current` 指针正确。
+- 无参数真链路：取到 v1.1.8 → 镜像分段下载 150 MB（约 1 分钟）→ 校验通过 → 解压 → 装完。
+- 覆盖安装（旧服务在跑）：先停 pid 29832，`app` 目录改名后重铺，893 文件，全程 1 秒。
+- 装完起服务：47615 pid 32492，`face=780 / 316 家族`；面板 CDP 截图正常显示 v1.1.8 列表
+  （`data/panel-after-setup.png`）。
+
+### 未验证
+
+- 干净机器（没有 runtime、没有 Node）的首次安装：本机 runtime 已存在，走的是「跳过」分支。
+  首次铺设 400 MB runtime 的路径只靠代码走查，没实机跑过。
+- 镜像在别人网络上是否都通、速度如何：只在本机测过。
+
+---
+
 ## 发版 1.1.7（2026-12-04 17:33）
 
 用户确认更新日志后发版，把 11-20 之后积压的四轮改动一次性发出去（第三轮卡片改版、第四轮任意字体卸载、

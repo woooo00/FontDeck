@@ -32,12 +32,30 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 DIST = os.path.join(BUILD, "dist")
 
+def _latest_dir(base, probe):
+    """工具链的 versions/<ver>/ 会随升级整体换掉，写死版本号迟早失效
+    （2026-12-05 就发生过 node 22.22.2-6 被 22.23.4-6 顶掉）。取 mtime 最新的那个。"""
+    try:
+        found = []
+        for name in os.listdir(base):
+            p = os.path.join(base, name, probe)
+            if os.path.isfile(p):
+                found.append((os.path.getmtime(p), os.path.join(base, name)))
+        if found:
+            found.sort()
+            return found[-1][1]
+    except OSError:
+        pass
+    return base
+
+
 # 开发机上跑这套东西用的运行时。打包时从这里取，避免依赖系统 PATH。
-NODE_DIR = r"C:\Users\6\.workbuddy\binaries\node\versions\22.22.2-6"
+_HOME_BIN = os.path.join(os.path.expanduser("~"), ".workbuddy", "binaries")
+NODE_DIR = _latest_dir(os.path.join(_HOME_BIN, "node", "versions"), "node.exe")
 NODE_EXE = os.path.join(NODE_DIR, "node.exe")
 NPM_CLI = os.path.join(NODE_DIR, "node_modules", "npm", "bin", "npm-cli.js")
-PY_BASE = r"C:\Users\6\.workbuddy\binaries\python\versions\3.13.12"
-PY_SITE = r"C:\Users\6\.workbuddy\binaries\python\envs\default\Lib\site-packages"
+PY_BASE = _latest_dir(os.path.join(_HOME_BIN, "python", "versions"), "python.exe")
+PY_SITE = os.path.join(_HOME_BIN, "python", "envs", "default", "Lib", "site-packages")
 
 # 运行时真正需要的依赖。原始 package.json 把 typescript / @types 也放在
 # dependencies 里（类型检查用），打进去白占 35MB，这里只取运行时的。

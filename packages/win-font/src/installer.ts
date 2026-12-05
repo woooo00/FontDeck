@@ -465,7 +465,42 @@ function doUninstall(ledger: Ledger, record: InstalledRecord): UninstallResult {
       return { ok: false, error: "拒绝操作：该文件不在用户字体目录内" };
     }
 
-    /* 1. 摘掉注册表登记 —— 按路径匹配最准，一条不剩 */
+    /*
+     * 顺序很重要：登记必须等文件真的挪走了才摘。
+     *
+     * 原来先摘登记、再删文件，一旦文件被 Illustrator 占用就留下
+     * 「文件还在字体目录、系统却不认识它」的孤儿 —— 重启后这些字重直接从
+     * AI 里消失，而面板还显示得好好的。2026-12-04 17:44 就是这样弄坏了
+     * 三个 Arial 字重（arialbd / ariali / arial-eec8b）。
+     */
+    const sessionRemoved = removeFontResource(record.filePath);
+
+    /* 1. 文件移到备份目录，不真删 */
+    let backupPath: string | undefined;
+    if (fs.existsSync(record.filePath)) {
+      const dir = backupDir();
+      fs.mkdirSync(dir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      backupPath = path.join(dir, `${stamp}_${record.fileName}`);
+      try {
+        fs.renameSync(record.filePath, backupPath);
+      } catch (e: any) {
+        const code = e?.code ?? "";
+        if (code === "EBUSY" || code === "EPERM" || code === "EACCES") {
+          /* 文件没动、登记也没动，把会话挂载补回去就完全回到原样 */
+          if (sessionRemoved) addFontResource(record.filePath);
+          return {
+            ok: false,
+            error:
+              "这个字体正被别的程序占用（多半是 Illustrator 或 Office），" +
+              "所以什么都没改。关掉这些程序再试一次就行。",
+          };
+        }
+        throw e;
+      }
+    }
+
+    /* 2. 文件已经挪走，这才摘登记 —— 按路径匹配最准，一条不剩 */
     const removedValues: string[] = deleteFontRegistryValuesByPath(record.filePath);
 
     /*
@@ -480,37 +515,6 @@ function doUninstall(ledger: Ledger, record: InstalledRecord): UninstallResult {
         } catch {
           /* 单条失败继续 */
         }
-      }
-    }
-
-    /* 2. 从当前会话卸载 */
-    removeFontResource(record.filePath);
-
-    /* 3. 文件移到备份目录，不真删 */
-    let backupPath: string | undefined;
-    if (fs.existsSync(record.filePath)) {
-      const dir = backupDir();
-      fs.mkdirSync(dir, { recursive: true });
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      backupPath = path.join(dir, `${stamp}_${record.fileName}`);
-      try {
-        fs.renameSync(record.filePath, backupPath);
-      } catch (e: any) {
-        /*
-         * 最常见的原因是字体正被 Illustrator / Word 之类占着。
-         * 这时候登记和会话挂载都已经摘了，但文件还在原地 ——
-         * 必须说清楚当前处于半成品状态，不能含糊成「卸载失败」。
-         */
-        const code = e?.code ?? "";
-        if (code === "EBUSY" || code === "EPERM" || code === "EACCES") {
-          return {
-            ok: false,
-            error:
-              "这个字体正被别的程序占用（多半是 Illustrator 或 Office）。" +
-              "请先关掉这些程序再试一次；登记已经从系统里摘掉了，重启后会重新出现。",
-          };
-        }
-        throw e;
       }
     }
 
