@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>功能 · FontDeck —— 字体库、转曲恢复、字体找回、一键安装</title>
+  <meta name="description" content="FontDeck 四大功能详解：字体库分类预览、转曲文字恢复为可编辑文本、缺失字体自动找回与近似替换、字体一键安装。">
+  <link rel="icon" type="image/png" href="assets/img/icon.png">
+  <link rel="stylesheet" href="assets/css/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav">
+      <a class="brand" href="/"><img src="assets/img/icon.png" alt="FontDeck 图标">FontDeck</a>
+      <nav class="nav-links" aria-label="主导航">
+        <a href="/">首页</a>
+        <a href="/features" class="active">功能</a>
+        <a href="/changelog">更新日志</a>
+        <a href="/download">下载</a>
+        <a href="https://github.com/woooo00/FontDeck" target="_blank" rel="noopener" class="nav-mobile-only">GitHub</a>
+      </nav>
+      <div class="nav-right">
+        <a class="gh" href="https://github.com/woooo00/FontDeck" target="_blank" rel="noopener">GitHub</a>
+        <a class="nav-dl" href="/download">免费下载</a>
+        <button class="menu-btn" type="button" aria-label="打开菜单" aria-expanded="false"><span></span></button>
+      </div>
+    </div>
+  </header>
+
+  <section class="page-hero">
+    <div class="container">
+      <div class="eyebrow"><i></i>FontDeck 功能</div>
+      <h1>一个面板，<em>管好所有字体。</em></h1>
+      <p>字体库、转曲恢复、字体找回、一键安装——都是设计师每天会遇到的真实问题。</p>
+      <nav class="anchor-nav" aria-label="功能导航">
+        <a href="#library">字体库</a>
+        <a href="#recover">转曲恢复</a>
+        <a href="#fix">字体找回</a>
+        <a href="#install">一键安装</a>
+      </nav>
+    </div>
+  </section>
+
+  <section class="section" style="padding-top: 26px;">
+    <div class="container">
+
+      <!-- 字体库 -->
+      <div class="deep-row reveal" id="library">
+        <div class="deep-text">
+          <span class="tag">01 · 字体库</span>
+          <h3>所有字体，<br>一眼看明白</h3>
+          <p>把电脑里装好的字体集中到一个面板里：按风格分类、点开就能预览，选字体不再靠记忆和翻文件夹。</p>
+          <ul class="check-list">
+            <li><b>自动分类</b>：中文、西文、衬线、无衬线、等宽、手写，一眼找到想要的风格。</li>
+            <li><b>搜索过滤</b>：按字体名、文件名、PostScript 名搜索。</li>
+            <li><b>选区当样张</b>：在 Illustrator 里选中一段文字，面板里的字体样张会自动换成这段文案，所见即所得。</li>
+            <li><b>应用与安装</b>：点一下把字体应用到选中文字；字体文件也可以直接拖进面板安装。</li>
+            <li><b>卸载更彻底</b>：面板里装的字体能卸载，系统字体也可以卸载，不怕装多了拖慢电脑。</li>
+          </ul>
+        </div>
+        <div class="deep-visual">
+          <div class="lib-visual">
+            <div class="frame"><img src="assets/img/panel-library-top.png" alt="FontDeck 字体库面板"></div>
+            <div class="lib-float"><b>字体库（328 个）</b>点哪个，预览哪个</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 转曲恢复 -->
+      <div class="deep-row rev reveal" id="recover">
+        <div class="deep-text">
+          <span class="tag">02 · 转曲恢复</span>
+          <h3>转曲的文字，<br>也能找回来</h3>
+          <p>客户发来一份文字已经全部转曲的稿子，却说「改两个字」——以前只能重排，现在 FontDeck 能识别出原来的字体，并把文字恢复成可编辑文本框。</p>
+          <ul class="check-list">
+            <li><b>选中即用</b>：在 Illustrator 里选中已经转曲的文字，点「识别选中的转曲文字」。</li>
+            <li><b>整行识别 + 字体比对</b>：给出识别结果和字体推荐，字号、字距、基线一起还原。</li>
+            <li><b>横排 / 竖排</b>：按原稿排列方向恢复，排版不乱。</li>
+            <li><b>结果可修</b>：识别文案、字体都可以手动改；知道原文时可以粘贴整句一键填入。</li>
+            <li><b>本地运行</b>：识别只在本机进行，图片和稿件不上传。</li>
+          </ul>
+          <div class="note-box">识别模型对带重音的大写字母（如 É）可能输出成不带重音的 E，可以在「整行识别结果」里手动补上；字体推荐和排版不受影响。</div>
+        </div>
+        <div class="deep-visual">
+          <div class="restore-visual">
+            <div class="rv-card">
+              <div class="rv-label">STEP 1 · 选中转曲文字</div>
+              <div class="rv-glyphs">
+                <span class="rv-word line">AVERTISSEMENT</span>
+              </div>
+            </div>
+            <div class="rv-card">
+              <div class="rv-label">STEP 2 · 识别并推荐字体</div>
+              <div class="rv-result" style="text-align:left;margin-top:8px">
+                <b>HarmonyOS Sans Light</b>
+                <span>置信度 94% · 字重 95% · 字宽 92%</span>
+              </div>
+              <div class="rv-bar"><span>整行识别</span><span>3 行</span><span>横排</span></div>
+            </div>
+            <div class="rv-card">
+              <div class="rv-label">STEP 3 · 恢复为可编辑文字</div>
+              <div class="rv-glyphs">
+                <span class="rv-word fill" style="font-size:26px;font-weight:700">AVERTISSEMENT</span>
+                <span class="rv-arrow">✓</span>
+              </div>
+              <div class="rv-bar"><span>字号已还原</span><span>字距已还原</span><span>可编辑文本框</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 字体找回 -->
+      <div class="deep-row reveal" id="fix">
+        <div class="deep-text">
+          <span class="tag">03 · 字体找回</span>
+          <h3>缺字体，<br>自己找回来</h3>
+          <p>打开别人的稿子弹出「缺少字体」，不用再到处找安装包。字体找回会扫描文档里缺失的字体，逐个处理。</p>
+          <ul class="check-list">
+            <li><b>去下载</b>：自动在字客网查找同名款，从搜索、登录、下载、解压、安装到回填文档文字，共 7 个步骤全部有进度条和明细。</li>
+            <li><b>下载进度实时可见</b>：能看到已下载的大小和百分比；压缩包自动解压并提取字体文件。</li>
+            <li><b>换近似字体</b>：本机已有接近的字体，点一下把文档里的文字整体替换过去。</li>
+            <li><b>微信扫码登录</b>：网站需要登录时弹出微信二维码，扫完自动继续。</li>
+            <li><b>不会重复下载</b>：替换完成后按钮锁定为「已完成」，点到也不会重跑一遍。</li>
+          </ul>
+          <div class="note-box warn">字体来自字客网，仅供个人学习、试用，请勿商用；商用请购买正版授权。少数中文字体（如 Adobe 宋体）网站没有收录，只能使用「换近似字体」。</div>
+        </div>
+        <div class="deep-visual">
+          <div class="mock-phone">
+            <div class="ph"><b>字体找回</b><span>扫描到 1 个缺失字体</span></div>
+            <div class="tabs"><span>字体库</span><span>恢复转曲</span><span class="on">字体找回</span></div>
+            <div class="pb">
+              <div style="padding:10px 12px;border-radius:11px;background:#fff;border:1px solid #efedf6;display:flex;justify-content:space-between;align-items:center">
+                <span><b style="font-size:13px">Lato Bold</b><br><span class="miss">文档缺少此字体</span></span>
+                <span class="sm-bar" style="width:86px;margin:0"><i></i></span>
+              </div>
+              <div class="steps-mock">
+                <div class="sm-step done"><span class="ico">✓</span>搜索字客网<span class="right">完成</span></div>
+                <div class="sm-step done"><span class="ico">✓</span>登录验证<span class="right">完成</span></div>
+                <div class="sm-step done"><span class="ico">✓</span>下载字体文件<span class="right">485 KB</span></div>
+                <div class="sm-step done"><span class="ico">✓</span>解压字体包<span class="right">完成</span></div>
+                <div class="sm-step done"><span class="ico">✓</span>安装到系统<span class="right">Lato-Bold</span></div>
+                <div class="sm-step done"><span class="ico">✓</span>回填文档文字<span class="right">完成</span></div>
+                <div class="sm-step done"><span class="ico">✓</span>完成<span class="right">100%</span></div>
+              </div>
+              <div class="mock-primary" style="background:#e7f7ef;color:#2f9e6e;box-shadow:none">✓ 已完成</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 一键安装 -->
+      <div class="deep-row rev reveal" id="install">
+        <div class="deep-text">
+          <span class="tag">04 · 一键安装</span>
+          <h3>装字体，<br>不再是体力活</h3>
+          <p>双击、下一步、再下一步……装一批字体要点十几次。把字体文件直接拖进 FontDeck 面板，进度条走完就能在 Illustrator 里用了。</p>
+          <ul class="check-list">
+            <li><b>拖入即安装</b>：支持 .ttf / .otf 等常见字体文件，也可一次拖入多个。</li>
+            <li><b>多字重展开</b>：一个字体家族下的 Regular、Bold、Light 等字重分开管理。</li>
+            <li><b>系统字体也能卸载</b>：不想要的字体随时清理，面板会提示卸载单个字重的影响。</li>
+            <li><b>安装即刷新</b>：装好后面板立刻可用，Illustrator 极端情况下重启一次即可识别。</li>
+          </ul>
+        </div>
+        <div class="deep-visual">
+          <div class="mock-phone">
+            <div class="ph"><b>字体库</b><span>拖拽安装</span></div>
+            <div class="tabs"><span class="on">字体库</span><span>恢复转曲</span><span>字体找回</span></div>
+            <div class="pb">
+              <div class="drop" style="margin-top:0">
+                <div class="ttf">TTF</div>
+                <div><b>HarmonyOS-Sans.ttf</b><small>松开即可安装 · 支持多字重</small></div>
+              </div>
+              <div class="drop" style="margin-top:10px">
+                <div class="ttf" style="background:linear-gradient(160deg,#8b6cf8,#6d4ae8)">OTF</div>
+                <div><b>MiSans-Semibold.otf</b><small>正在安装 72%</small></div>
+              </div>
+              <div class="rv-bar" style="margin-top:14px"><span>已安装 1 个</span><span>字体库（328 个）</span><span>自动刷新</span></div>
+              <div class="mock-primary">✓ 安装完成，可在面板中直接使用</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <section class="section" style="padding-top: 10px;">
+    <div class="container">
+      <div class="cta-panel reveal">
+        <div class="eyebrow" style="background:rgba(255,255,255,.1);border-color:rgba(255,255,255,.2);color:#d9d0ff;box-shadow:none"><i></i>完全免费 · 持续更新</div>
+        <h2 style="margin-top:18px">现在就把 FontDeck 装进 Illustrator</h2>
+        <p>支持 Windows · Illustrator 2020+ · 最新版本 <span data-latest-version>v1.2.0</span></p>
+        <div class="btn-row">
+          <a class="btn white" href="https://github.com/woooo00/FontDeck/releases/latest/download/FontDeck-Setup.exe">↓&nbsp; 下载安装器</a>
+          <a class="btn outline-white" href="/download">查看安装说明</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="/"><img src="assets/img/icon.png" alt="FontDeck 图标">FontDeck</a>
+          <p>装进 Illustrator 的字体管理插件：字体库、转曲恢复、字体找回、一键安装。</p>
+          <div class="social">
+            <a class="douyin-link" href="https://www.douyin.com/search/FontDeck" target="_blank" rel="noopener">抖音：FontDeck（字体重生）
+              <span class="qr-pop" role="tooltip">
+                <img src="assets/img/douyin-qr.png" alt="FontDeck 抖音二维码">
+                <b>抖音扫码关注</b>
+                <small>抖音号 68769708258</small>
+              </span>
+            </a>
+          </div>
+        </div>
+        <div class="footer-col">
+          <h4>页面</h4>
+          <a href="/">首页</a>
+          <a href="/features">功能</a>
+          <a href="/changelog">更新日志</a>
+          <a href="/download">下载与安装</a>
+        </div>
+        <div class="footer-col">
+          <h4>功能</h4>
+          <a href="/features#library">字体库</a>
+          <a href="/features#recover">转曲恢复</a>
+          <a href="/features#fix">字体找回</a>
+          <a href="/features#install">一键安装</a>
+        </div>
+        <div class="footer-col">
+          <h4>说明</h4>
+          <span>支持 Windows 10 / 11（64 位）</span>
+          <span>Illustrator 2020 及以上</span>
+          <span>完全免费，欢迎反馈</span>
+          <span>匿名使用统计，不含稿件内容</span>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© <span data-year>2026</span> FontDeck · Made for designers</span>
+        <span>不是 Adobe 官方产品，Adobe Illustrator 是 Adobe 公司的商标</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="assets/js/main.js"></script>
+</body>
+</html>

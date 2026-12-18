@@ -2694,3 +2694,24 @@ apply-trace 里新增 `lift / dy / resid / fixed / boxH/size`：
   - 线上：https://github.com/woooo00/FontDeck/releases/tag/v1.2.0
   - `/releases/latest` → tag v1.2.0。
 - 与 1.1.9 相同：代码未 push 到 main（本机无 git），tag 指向远端 main 当时的 HEAD；工作树里 1.2.0 的代码需要用户在自己机器上 push。
+
+### 补推代码到 main（2026-12-18）
+
+后来发现 `C:\Users\6\.workbuddy\binaries\PortableGit\versions\1.3.0\cmd\git.exe` 其实是可用的（之前只搜了 PATH 和浅层目录）。用 gh 的 token 走临时 extraheader 推送：
+
+- `.gitignore` 追加 `stats/node_modules/`、`stats/.wrangler/`、`stats/*.log`（避免把统计服务的依赖和本地 D1 调试库提上去）。
+- commit `2f23ce3`：`1.2.0: 使用统计、字体找回步骤可视化、恢复转曲修复`（32 个文件，含 1.1.9 起积压的 fontke.ts、CHANGELOG.md、stats/ 等）。
+- `push origin main`（第一次被 Connection reset，重试成功）；把本地 `v1.2.0` tag 强制指到 `2f23ce3` 并推到远端，使 tag 与这次发布代码一致。
+- 远端核验：main = 2f23ce3，tag v1.2.0 = 2f23ce3，Release v1.2.0 正式、资产 2 个。
+
+### 新图标、4:3 海报、安装器重编与官网上线（2026-12-18）
+
+- 新图标：`assets/icon/`（icon-1024/512/256/128/64/48/32/16.png + FontDeck.ico），commit `c47fa9f`。
+- 4:3 海报：`assets/poster/FontDeck-poster-4x3.png`（2400×1800），commit `2606f44`；后用新图标替换 Logo，commit `b204eac`。
+- 安装器：用 `csc.exe /win32icon:assets\icon\FontDeck.ico` 重编 `FontDeck-Setup.exe`（118272 字节），上传到 Release v1.2.0 作为第 3 个资产（uploaded）。
+- 官网（方案二 · 浅色 Bento）：源码在 `website/`，纯静态 4 页（`index.html` / `features.html` / `download.html` / `changelog.html`），共享 `assets/css/style.css`、`assets/js/main.js`（版本号从 GitHub latest release 读取，失败回退 v1.2.0）。
+  - 下载按钮：`https://github.com/woooo00/FontDeck/releases/latest/download/FontDeck-Setup.exe`；联系方式指向抖音同名账号（暂用搜索页链接，待替换为精确主页）。
+  - 托管：Cloudflare Pages 项目 `fontdeck-site`，地址 `https://fontdeck-site.pages.dev`；部署命令（需设 `XDG_CONFIG_HOME=C:\Users\6\AppData\Roaming\xdg.config`）：
+    `node <sandbox node> fontdeck\stats\node_modules\wrangler\bin\wrangler.js pages deploy fontdeck\website --project-name fontdeck-site --branch main --commit-dirty=true`
+  - 已用无头 Edge / CDP 做 1600px 与 390px 全页截图验收，修复了移动端 deep-row 溢出和 FAQ 长路径溢出；线上四页均 200。
+  - `website/` 与 `assets/site-proposals/` 尚未 commit/push 到 GitHub（按约定等用户明确通知）。
