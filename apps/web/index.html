@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FontDeck · 字体库</title>
-<link rel="stylesheet" href="style.css?v=74">
+<link rel="stylesheet" href="style.css?v=87">
 </head>
 <body>
 
@@ -14,7 +14,7 @@
     <span class="name">FontDeck</span>
     <span class="app-ver" id="appVer" hidden></span>
     <button class="upd-pill" id="updPill" type="button" hidden>有更新</button>
-    <span class="count" id="count">—</span>
+    <button class="stats-pill" id="statsPill" type="button" hidden title="匿名使用统计"></button>
   </div>
   <div class="search-row">
     <input id="search" type="search" placeholder="搜索字体名、文件名、PostScript 名…" autocomplete="off" spellcheck="false">
@@ -23,8 +23,9 @@
 </header>
 
 <nav class="tabs" id="tabs">
-  <button class="tab is-active" data-pane="library">字体库</button>
+  <button class="tab is-active" data-pane="library">字体库<span class="count" id="count"></span></button>
   <button class="tab" data-pane="recover">恢复转曲</button>
+  <button class="tab" data-pane="fix">字体找回</button>
 </nav>
 
 <!-- 字体库 -->
@@ -126,6 +127,20 @@
   </div>
 </section>
 
+<!-- 字体找回 -->
+<section id="pane-fix" class="pane" hidden>
+  <div class="rec">
+    <div class="rec-intro">
+      <p>扫描当前文档里<strong>缺失的字体</strong>，逐个处理。</p>
+      <p class="rec-hint">「去下载」从字客网找回并装回；「换近似字体」用本机已装字体替上。需要登录字客网时会弹微信扫码，登录后自动继续。</p>
+    </div>
+    <div class="fix-disclaim">字体来自字客网，仅供个人学习、试用，请勿商用；商用请购买正版授权。</div>
+    <button id="fixScanBtn" class="btn primary wide">扫描缺失字体</button>
+    <div id="fixStatus" class="rec-status"></div>
+    <div id="fixList" class="fix-list"></div>
+  </div>
+</section>
+
 <!-- 详情抽屉 -->
 <div id="drawerMask" class="mask"></div>
 <aside id="drawer" class="drawer">
@@ -183,7 +198,31 @@
 <div id="dropHint" class="drop-hint"><span>松开即可安装字体</span></div>
 <div id="toast" class="toast"></div>
 
-<script src="app.js?v=73"></script>
+<!-- 字客网微信扫码登录 -->
+<div class="mask" id="fixQrMask">
+  <div class="fix-qr-card" role="dialog" aria-modal="true" aria-labelledby="fixQrTitle">
+    <button id="fixQrClose" class="drawer-close" aria-label="关闭">×</button>
+    <div class="fix-qr-title" id="fixQrTitle">登录字客网</div>
+    <div class="fix-qr-sub">用微信扫一扫，登录后自动继续补齐</div>
+    <img id="fixQrImg" class="fix-qr-img" alt="微信登录二维码">
+    <div id="fixQrState" class="fix-qr-state">正在获取二维码…</div>
+    <button id="fixQrCancel" class="btn" type="button">取消</button>
+  </div>
+</div>
+
+<!-- 匿名使用统计说明与开关：点顶栏「已装 N 台 · 使用 M 次」打开 -->
+<div class="mask" id="statsMask">
+  <div class="stats-pop" role="dialog" aria-modal="true" aria-labelledby="statsTitle">
+    <div class="stats-pop-head">
+      <span class="stats-pop-title" id="statsTitle">匿名使用统计</span>
+      <button class="stats-pop-close" id="statsClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <p class="stats-pop-desc" id="statsPopDesc">只统计：随机生成的匿名设备标识、用到的功能、日期和插件版本号。不会上传字体名、文档名、文件名或任何路径。</p>
+    <div class="stats-pop-foot" id="statsPopFoot"></div>
+  </div>
+</div>
+
+<script src="app.js?v=89"></script>
 <script src="update.js?v=6"></script>
 
 

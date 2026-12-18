@@ -54,14 +54,20 @@
         if (d.type === "openUrl") {
             var target = String(d.url || "");
             if (!/^https?:\/\//i.test(target)) return;
+            var opened = false;
             try {
-                if (window.__adobe_cep__ && typeof window.__adobe_cep__.openURLInDefaultBrowser === "function") {
+                /* CEP 11/12 真正提供的是 cep.util.openURLInDefaultBrowser；
+                   __adobe_cep__.openURLInDefaultBrowser 在实测里是 undefined，只留作老版本兼容 */
+                if (window.cep && window.cep.util && typeof window.cep.util.openURLInDefaultBrowser === "function") {
+                    window.cep.util.openURLInDefaultBrowser(target);
+                    opened = true;
+                } else if (window.__adobe_cep__ && typeof window.__adobe_cep__.openURLInDefaultBrowser === "function") {
                     window.__adobe_cep__.openURLInDefaultBrowser(target);
+                    opened = true;
                 }
-            } catch (err) { /* 宿主不支持就算了，前端有复制地址的兜底 */ }
-            /* 回执：前端靠它判断「到底是打开了，还是这条消息被丢了」。
-               旧版桥接没有这个分支，前端会超时降级成显示地址。 */
-            post(e.source, { tag: TAG, type: "openUrlDone", url: target });
+            } catch (err) { opened = false; }
+            /* 回执只在接口真的调用后发；没打开就不回执，前端 800ms 后走复制地址兜底 */
+            if (opened) post(e.source, { tag: TAG, type: "openUrlDone", url: target });
             return;
         }
 

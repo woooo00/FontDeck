@@ -167,8 +167,10 @@ export async function matchFont(
     const allow = new Set(options.candidateIds);
     pool = pool.filter((f) => allow.has(f.id));
   } else {
-    /* 中文样本只比含中文字形的字体，省掉一大半无用的打开操作 */
-    pool = pool.filter((f) => (wantCjk ? f.hasCJK : true));
+    /* 中文样本只比含中文字形的字体，省掉一大半无用的打开操作；
+       西文样本同理先排掉「明确没有拉丁字形」的，打开一个字体要 10ms 上下，
+       每少开一批就是几百毫秒 */
+    pool = pool.filter((f) => (wantCjk ? f.hasCJK : f.hasLatin !== false));
   }
   /*
    * 同一款字体装了两份（本机用户目录 + 系统目录）时按 PostScript 名去重。

@@ -2397,3 +2397,300 @@ apply-trace 里新增 `lift / dy / resid / fixed / boxH/size`：
 - 安装界面可以再加：拖入前的字体信息预览、批量安装进度
 - 索引缓存：现在每次启动都全量扫（1.5s），可落盘缓存到 `data/index.json` 做增量刷新
 - 相似度的已知短板：中文字体里「无衬线」和「衬线」的分数区间有重叠（宋体的推荐里会混进 MiSans 86%）。要分清得加「衬线特征」维度，不是调参能解决的
+
+---
+
+## 1.1.9 版本号与更新说明（2026-12-11）
+
+用户要求按正规发版流程处理：先比对 v1.1.8 与当前工作树的实际差异，再写更新说明，并把版本号提到 1.1.9。
+
+### 版本号
+
+- `package.json` 1.1.8 → **1.1.9**；`apps/cep/CSXS/manifest.xml` 三处同步（`ExtensionBundleVersion`、`Extension Version`、`<Version>1.1.9.0</Version>`）。
+- 面板页脚的版本号取自服务端 `/api/update/info` 的 `current`（读 `package.json`），因此重启服务后即显示 v1.1.9，无需改前端。
+- **未打包、未打 tag、未上传 Release**，等用户明确通知。
+
+### 差异比对方式
+
+无 git（PATH 里没有），改用文件级 + 行级对比，基线取 `build\stage\FontDeck-1.1.8`（发布件）与 `%LOCALAPPDATA%\FontDeck\app\1.1.8`：
+
+| 文件 | 变化 |
+| --- | --- |
+| apps/service/src/main.ts | 2816 → 3661（+846 / −1） |
+| apps/service/src/fontke.ts | 新增 |
+| apps/service/src/elevate.ts | 267 → 281（+16 / −2） |
+| apps/cep/host/host.jsx | 1620 → 2051（+436 / −5） |
+| apps/web/app.js | 4061 → 4475（+416 / −2） |
+| apps/web/style.css | 3080 → 3253（+173） |
+| packages/ocr/worker.py | 2146 → 2227（+87 / −6） |
+
+结论：1.1.9 相对 1.1.8 是**功能性新增**（「字体找回」整套）为主，外加恢复转曲的倾斜估角重写与若干安装/提权缺陷修复。更新说明见 `CHANGELOG.md`。
+
+### 本轮验证
+
+- `tsc --noEmit` 0 错；`app.js`、`host.jsx` 语法检查通过。
+- 服务重启后 `/api/update/info` → `current: 1.1.9`，`/api/health` faces=789。
+- 真实稿件（198 段文字）扫描：3 个字体全部已装、0 处读不出，面板与 AI 字体表一致。
+
+### 上传 Release（2026-12-11）
+
+- python scripts/build-release.py：stage 391 MB → FontDeck-1.1.9.zip 150.3 MB、FontDeck-1.1.9-update.zip 17.3 MB。
+- 安装器 	ools/installer/build.cmd 在这台机器上跑不起来（cmd 读 UTF-8 中文注释乱码），改用 csc.exe 同样的参数直接编译，产物 uild\dist\FontDeck-Setup.exe。
+- 包内抽查：VERSION=1.1.9、pp/package.json=1.1.9、panel/CSXS/manifest.xml=1.1.9、host.jsx 含 dFontRegistry/dIsBuiltinStyle、ontke.ts 在、worker.py 含 stimate_skew_mask、index.html 引用 =83。
+- 先建 draft → 上传三个资产（94 s）→ 改为正式发布并置为 Latest：https://github.com/woooo00/FontDeck/releases/tag/v1.1.9
+- **代码未推送**：本机没有可用的 git（PATH 与 PortableGit 目录里都没有 git.exe），tag 指向远端 main 当时的 HEAD。工作树里的 1.1.9 代码需要用户在自己机器上 push。
+
+
+## 恢复转曲 PARM 与识别提速（2026-12-11 晚，未发版）
+
+### 现象（诊断 FD-20261211-154743）
+
+两行菲律宾电话/售后文字的转曲稿：识别成功（2 行、36 单元、置信度 0.888/0.926），字体比对也成功（MiSans Medium 0.948），但**恢复阶段创建 0 个文本框、两行都报 `an Illustrator error occurred: 1346458189 ('PARM')`**，同时用户抱怨识别慢。
+
+### 取证
+
+- `%LOCALAPPDATA%\FontDeck\recover\apply-trace.log`：失败那次 trace 停在 `r0 contents 24ch` / `r1 contents 34ch`，**没有** `attr size=12` —— 说明挂在「取 characterAttributes / 设字号」这一步。
+- 同一台 AI（29.6.0）上，用 COM `DoJavaScript` 在临时文档和用户这份 PDF 里各复现一次「建层 → add → kind → contents → size → font」，**全部成功**；64 秒后再点一次同样的恢复也成功（trace `created=2 errors=0`）。判定为**临时状态型**原生报错，不是稳定的代码路径错误。
+- 顺带发现两个真实缺陷：失败的半成品文本框不清理（每失败一次留一个默认字体的框）、失败时错误信息只有错误码看不出卡在哪一步。
+
+### 改动
+
+- `host.jsx` `fdRecoverApply`：
+  - 进循环前 `app.activeDocument.selection = null`，先退出选中/文字编辑态。
+  - 每行最多建两次；`step` 变量记到「建框 / 转点文本 / 设竖排 / 写文字 / 取字符属性 / 设字号 / 赋字体」，失败时拼成「第 N 行设字号失败：…」返回，并写 trace `FAIL@step`。
+  - 失败立即 `tf.remove()`；整批 `created === 0` 时把空图层也删掉。
+- `pipeline.ts`：逐字 OCR 上限 16 个字（按墨迹面积取前 16），其余标 `skipped`；`text` 优先用整行结果拼接（避免逐字只认一部分时缺字、丢行）。
+- `fontMatch.ts`：西文样本排除 `hasLatin === false` 的 face（仅 17 个，收益小，保留）。
+- `worker.py`：PIL 字体对象缓存上限 600 → 2000。旧上限会在 780 个候选的整行比对中途清空缓存，紧接着的切片比对大字体要重读。
+
+### 验证
+
+- `tsc --noEmit` 0 错；`host.jsx` `node --check` 通过。
+- 重新注入运行中的 AI 后，用与失败案例同样的两行数据调 `fdRecoverApply`：`created=2, errors=[], font=MiSans-Medium, size≈5.99`，连续两次都成功；测完把测试图层删掉，稿件回到 3 层 / 14 文本框的原状。
+- `/api/recover/match` 同参数实测：改前冷跑 13.9 s；改后冷跑 11.2 s、热跑 5.9 s。**仍然偏慢**，瓶颈是 781 个 face × 2 行 = 1562 次 PIL 渲染，粗筛逻辑本身没动（动它会牵动已调好的准确率）。
+- 逐字通道从 36 字降到 16 字：按每字约 250 ms 估算约省 5 s，真实耗时要在下一次面板识别后看诊断日志确认。
+
+
+## 「对象无效」遮住真实错误 + 中文字框 PARM（2026-12-14，未发版）
+
+### 现象（诊断 FD-20261214-174916）
+
+「欧规(铭牌)」一行 6 个中文字，识别 533 ms、字体比对 741 ms 都正常（MiSans Semibold 0.879），但点恢复后**面板只弹「对象无效」**，`context.apply = {}`、`ui.lastError` 为空，看不出到底哪里失败。
+
+### 两个独立缺陷
+
+1. **错误被自己盖掉**：`fdRecoverApply` 在 `created === 0` 时删掉空图层，随后 return 里又读 `layer.name` —— 图层已经失效，这一读抛「对象无效」，把逐行的真实错误全吞了。诊断里用户看到的「对象无效」就是它。
+2. **真实错误是设字号 PARM**：`apply-trace.log` 显示 5 次点击、10 个建框尝试，全部停在 `contents` 之后、`attr size=12` —— 即「写完文字再设字号」这一步，每次都 `PARM (1346458189)`。同一台机器上「先赋字体 / 先设字号」都不报错。
+
+### 根因判断
+
+该文档（`WT-516 ATOPSKINS 售后卡…pdf`）里已有文字用的是 `AdobeSongStd-Light` —— **这台机器上缺失的中文字体**。新建中文字框会先落到这个缺字体上，属性写在「字体尚未解析成功」的范围上，Illustrator 就报 PARM；纯中文才触发，拉丁文不触发（此前 6 行 HarmonyOS 拉丁稿一次过）。
+
+### 改动（host.jsx）
+
+- `fdRecoverApply` 每行改成 **赋字体 → 设初始字号 → 写文字 → 量宽闭环**；空范围上赋字体失败会在写文字后再试一次。
+- 新增 `fdSetSize(tf, size)`：依次尝试 整范围属性 → `app.redraw()` 后重试 → `TextRange.size` → 逐字设，并记录成功的那条路（`_fdLastSizePath`）。字号彻底设不上时保留文本框并明确报「字号设不上」，不再整行丢弃。
+- 字号统一走局部变量 `curSize`，不再反复读 `attr.size`（改字号后该代理可能失效）。
+- 成功后仍按原逻辑做字号/字距/基线定位闭环。
+
+### 顺手修的观测性
+
+- `layer.name` 在建层时存成字符串，删层后不再读活对象。
+- 错误文案带步骤名和处置建议：`第1行设字号失败：…（先在 Illustrator 里按 Esc 退出文字编辑、取消选中，再点一次恢复）`。
+- `fdApplyTrace` 显式 `f.encoding = "UTF-8"`，日志里的中文步骤名不再乱码（之前 `FAIL@设字号` 显示成 `FAIL@ֺ`）。
+- `contents` 之后同时记录「JS 字数 / 文本框实际字符数」，并断言字符数为 0 时直接报错。
+
+### 验证
+
+- 用户这份文档里直接跑同一行数据：`created=1, errors=[], font=MiSans-Semibold, size≈11.97, 宽度 56.6 = 目标 56.6`。
+- 两行拉丁回归：`created=2, errors=[]`。
+- 测试图层已删除，文档回到 1 图层 / 3 文本框原状。
+- `node --check` 通过；改动已注入运行中的 Illustrator（无需重启）。
+
+## 恢复转曲：字号/字距不对 + 字体不对（重音行错位，FD-20261217-153721）
+
+一份 3 行法语安全警告标签（`AVERTISSEMENT:…` / `NIMMERGENT…` / `UTILISATION AU SEC SEULEMENT`）。现象：字体推荐成 Showcard Gothic（0.7549）、恢复后字号 4.98pt、整行宽 75.4 对目标 135.3pt（短 44.3%）。
+
+### 根因链路
+
+1. **É 的重音单独成行**：重音墨点（15×8px）和字身之间隔着 4px 白缝，`find_row_bands` 第一级分段把它当成独立一行 → 行数 4（多出一个空行），字身那一行从重音下方切开（`ÉECTRIQUE` → `EECTRIQUE`）。
+2. **textarea 吞掉开头的换行**：HTML `<textarea>` 会吃掉内容开头的一个换行，于是框里 3 行、`recLines` 4 行。上下面板按 `li` 对行号 → 整串错开一行：
+   - 字体比对第 1 行文字配到「只有重音的窄带」的框（高 2.56pt 的一条），候选全被 `angle` 门槛淘汰 → `compare_line_fonts` 退回兜底老分（整行余弦全在 0.75 上下、无区分度）→ Top1 成了 Showcard Gothic；
+   - 恢复时 `texts[0]` 配到重音带 → 第 1 行摆到重音条的位置上，第 3 行「UTILISATION…」配到第 2 行的框（宽 135.3）→ 字号被高度上限卡死 4.98pt、宽度闭环差 44%。
+3. **单个拉丁字母切片带毒**：É 的逐字框把重音一起框进去，OCR 只读成 `E`，切图是「带撇的 E」去比候选的 `E`，余弦 0.51 → 把 Helvetica 的 sliceFit 从 0.94 拖到 0.88。
+4. **OCR 读不出法文大写重音**：整行识别模型对 `É` 一律丢音（清晰渲染的 `ÉLECTRIQUE` 也读成 `ELECTRIQUE`）。原稿墨迹框被重音抬高 14%（69 vs 56px）→ 候选（无重音文本）的宽高比 / 字重全对不上 → 正确字体（Helvetica 系）geoFit 0.68、掉出前十。
+
+### 改动
+
+- `packages/ocr/worker.py`
+  - `find_row_bands`：并入「重音/变音符」带（比邻行矮一大半、宽扁、横向落在邻行范围内、离邻行够近）。行数 4 → 3。
+  - `strip_top_diacritics` + `line_feature(strip=)`：贴着行顶的宽扁小墨点（宽≥高×1.15，锐音 ´ / 抑音 ` / 长音 ˆ；i 点 0.90 不受影响）在比对前去掉；只在原稿行里真的检测到这种墨点时才启用（`clean_top`），其它稿子零额外耗时。
+  - 向量化改写（`connectedComponentsWithStats` 一次出 bbox），避免 18 行长文超时。
+- `apps/service/src/main.ts`：切片过滤新增一条 —— 单个拉丁字母/数字不当切片（汉字单字保留）。
+- `apps/web/app.js`
+  - `recLines` 只留有文字的整行；「整行识别结果」textarea 用同一份过滤，行数、行号一一对上。
+  - 新增 `pairLineRows()`：字体比对和恢复都按它配对（先按文字完全一致找行，找不到再按顺序取未用过的行），用户改了字/删了行也不会整体错位。
+- `apps/web/index.html`：`app.js?v=84`。
+
+### 验证（FD-20261217-153721 原始轮廓回放）
+
+- 几何/识别：bands `[[0,107],[107,179],[179,276]]`，3 行；doc 位置 y=315.55 / 311.05 / 306.55（行距 4.5pt 一致）。
+- 字体比对：Top1 Swansea 0.880 / NimbusSans-Regular 0.880 / Helvetica 0.878（Helvetica 系包揽前列），耗时 12s。
+- `scripts/verify-release.py` 6 个历史稿全部通过（两行英文 MiSans、细体 Sans Serif Collection、18 行俄语 MiSans、装饰字 华文琥珀、三行 HarmonyOS Sans、180° 倒转稿）。
+- 面板 iframe 已 reload（app.js?v=84），服务已重启。
+
+### 已知限制
+
+- 法语大写 `É` OCR 仍识别为 `E`（模型不支持输出该字符）；用户可在「整行识别结果」里手动补上重音。字体比对已不受影响。
+
+## 字体找回：补齐步骤可视化 + 进度条；「完成」不再重复下载（2026-12-17）
+
+用户反馈两点：
+1. 扫描到缺失字体、点「去下载」后，要能看到每一步的详细步骤和进度条；
+2. 替换完成后按钮变成「完成」，再点「完成」又会把 搜索→下载→替换 重跑一遍。
+
+### 根因（第 2 点）
+
+`fixDownload(entry)` 里所有结束分支都只是 `dlBtn.disabled=false; dlBtn.textContent="完成"`，但按钮的 click 监听自始至终是 `fixDownload(entry)`，没有任何终态标记 → 点「完成」= 再跑一遍全流程。改成：成功后 `entry.done = true`、按钮文案「已完成」且 `disabled = true`；`fixDownload` 开头 `if (entry.busy || entry.done) return;` 兜底（即使按钮被改回可点也不会重跑）。失败才是「重试」，可再点。
+
+### 步骤可视化（第 1 点）
+
+- 服务端 `apps/service/src/main.ts`：
+  - 新增内存任务表 `fixJobs`（只留最近 20 个）与 `createFixJob / fixJobStep / finishFixJob / runFontkeFetch`。
+  - `POST /api/fontke/fetch`：body 带 `async: true` → 立即返回 `{ok, job}` 并后台跑 `runFontkeFetch`（download → unzip → install 三步写入 job.steps，percent 0→45→60→100）；不带 `async` 维持旧的同步返回（状态码语义不变）。
+  - `GET /api/fontke/progress?id=<job>` → `{ok, job:{state, percent, steps, result, error}}`，任务不存在 404。
+- `apps/service/src/fontke.ts`：`rawFetch / request / downloadFont` 新增可选 `onProgress(got,total)`；最后一跳文件下载用 `res.body.getReader()` 边收边报字节数（有 Content-Length 时 percent 按真实比例走，没有时按已收字节估算并显示「已接收 xx」）。
+- 面板 `apps/web/app.js`：
+  - `fixStepsInit / fixStep / fixPct / fixFinish / fixFail`，7 步固定步骤表：搜索字客网 → 登录验证 → 下载字体文件 → 解压字体包 → 安装到系统 → 回填文档文字 → 完成。
+  - `fixFetchJob` 发起异步任务并每 220ms 轮询 `/api/fontke/progress` 写回步骤条；`fixApplyJob` 把服务端 0–100 映射到整条进度条 12%–80%。
+  - 整条进度条百分比：搜索 3→8、登录 12、服务端 12–80、回填 86→100；扫码取消/超时停在「登录验证」标红；某步失败只标红当前步并把按钮变「重试」。
+  - 完成后按钮锁死为「已完成」（`done` 标记）；`applySimilar` 期间 `busy` 时按钮禁用防并发。
+- `apps/web/style.css`：新增 `.fix-prog / .fix-bar / .fix-bar-in / .fix-bar-meta / .fix-steps / .fix-step(.is-pending/.is-active/.is-ok/.is-skip/.is-err) / .fix-step-ico（CSS 伪元素：○ / 旋转圈 / ✓ / – / ✕） / .fix-step-label / .fix-step-detail`。
+- `apps/web/index.html`：`style.css?v=84`、`app.js?v=85 → 86`。
+
+### 验证（服务重启 + 面板 reload 后实测）
+
+- 服务端直连：`search(Lato Bold)` → `fetch {async:true}` → 轮询看到 `download: 16 KB→448 KB / 485 KB`（percent 1→44）→ done，`installedCount=1, face=Lato-Bold`；未知 job → 404；非法 id → 400。
+- 面板内（CDP，前端临时 mock 缺失项，AI 内真实调用）：点击后步骤条依次 搜索✓ → 登录✓ → 下载（真实字节数与百分比前进）→ 解压✓ → 安装✓ → 回填✓ → 完成✓，进度条 3%→100%，按钮变「已完成」且 `disabled=true`，`fetch(/api/fontke/fetch)` 只发了 1 次；强制改回可点再点，fetch 计数仍为 1（`done` 兜底生效）。
+- 回填失败分支（AI 尚未加载新装的字体 → `AI 里找不到这个字体`）：回填步标红、完成步标「– 已安装，未回填」、按钮同样锁死「已完成」，不会重复下载。
+- 改动未改版本号、未打包、未推送。
+
+## 匿名使用统计：首页两个数字 + Cloudflare 看板（2026-12-18）
+
+用户要在首页顶栏「FontDeck v1.1.9」和「328 个」之间显示两个数字：装了多少台设备、一共用了多少次插件功能；并能用免费服务器看更全的数据（累计设备、日活、每日使用次数、功能/版本分布、设备列表、CSV 导出）。最终方案：Cloudflare Workers + D1（免费额度），插件端离线队列 + 定时批量上报。
+
+### 云端 `stats/`（新增目录，独立于插件打包）
+
+- `wrangler.toml` / `schema.sql` / `src/worker.js` / `src/admin.html` / `src/worker.js` 路由：
+  - `POST /v1/report`：`x-fd-key` 鉴权；body `{installId, version, os, arch, events:[{id,name,day,ts}]}`；installId 正则 `^[A-Za-z0-9_-]{8,64}$`，事件名 `^[a-z][a-z0-9_]{2,31}$`，单批最多 200 条；`INSERT OR IGNORE` 幂等；devices upsert。
+  - `GET /v1/summary`：返回 `{ok,devices,uses}`（distinct installId / 非 app_open 事件数）。
+  - `GET /admin?token=` 看板；`GET /admin/data?days=7|30|90`；`GET /admin/csv?type=day|feature`。
+- 看板：四个指标卡（累计设备 / 今日活跃 / 今日使用次数 / 近 7 日活跃）、每日趋势（柱=使用次数，折线=活跃设备，纵轴取 3 的倍数保证刻度为整数）、功能分布（中文标签 + 占比条）、版本分布、最近活跃设备、按天/功能导出 CSV。
+
+### 插件端
+
+- `apps/service/src/stats.ts`（新增）：
+  - `data/install.json` 随机 UUID 匿名设备标识（不含机器码）；`data/stats-queue.jsonl` 本地队列（上限 5000 条丢最旧）；`data/stats-cache.json` 摘要缓存；`data/stats.json` 可覆盖 `{url,key,enabled}`（用户开关写这里，默认开）。
+  - 上报时机：启动 8 秒后首批 / 每 15 秒 tick / 队列满 30 条立刻发；每次最多 100 条，超时 6 秒，失败冷却 30 秒；成功后按 id 删掉已发事件；每天第一次 tick 补一条 `app_open` 心跳。
+  - `day` 按北京时间（UTC+8）由客户端算好；只传 installId / 事件名 / 日期 / 版本 / 系统 / 架构。
+  - 关闭开关：`setStatsEnabled(false)` 立即停报并清空本地队列；重新打开立刻 flush。
+- `apps/service/src/main.ts` 埋点：
+  - `/api/usage/hit`：`weight>=2` 且 ok 时记 `apply_font`（weight 3）或 `recover_apply`（weight 2）。
+  - `/api/install`、`/api/install-raw` 成功后 `install_font`；`/api/uninstall` 四个成功分支 `uninstall_font`。
+  - `/api/recover/match` 成功后 `recover_scan`；`/api/missing/analyze` 成功后 `fix_scan`；`runFontkeFetch` 安装成功 `fix_download`。
+  - 新接口：`GET /api/stats/summary`（首页数字，缓存 60 秒，刷新最多等 2.6 秒）、`GET/POST /api/stats/settings`（读/写开关）、`POST /api/stats/track`（白名单事件名）。
+  - `listen()` 成功回调里 `initStats(ROOT, {version})` + `statsStart()`。
+- 面板 `apps/web`：
+  - 顶栏新增 `#statsPill`（在版本号与字体数之间），显示「已装 N 台 · 使用 M 次」，关闭时显示「使用统计已关」；拿不到缓存显示「已装 — 台 · 使用 — 次」，3 秒重试最多 2 次。
+  - 点数字打开 `#statsMask` 弹层：隐私说明 + 开关（`#statsSwitch`），切换即 `POST /api/stats/settings`；保存失败回滚开关。
+  - `applySimilar` 替换成功（`changed>0`）调 `statsTrack("fix_similar")`。
+  - `index.html`：`style.css?v=84 → 85`、`app.js?v=86 → 87`。
+
+### 验证（本机接 `wrangler dev` 127.0.0.1:8787 实测）
+
+- 服务重启后生成 `data/install.json`（uuid），约 8 秒后队列清空；顶栏显示「已装 3 台 · 使用 5 次」，截图确认未挤压右侧「328 个」。
+- `POST /api/stats/track {name:"fix_similar"}` → 入队 1 条，17 秒内自动发出，云端 `uses 4→5`；非法事件名 → 400。
+- 开关关闭 → `data/stats.json` 写 `enabled:false`（保留 url/key），pill 变「使用统计已关」，此时 `/api/stats/track` 不入队（队列 0 字节）；重新打开 → `enabled:true`，pill 恢复数字。
+- 看板 Edge headless 截图：卡片、趋势图纵轴 0/2/4/6、功能分布含「字体找回 · 换近似字体」、设备列表均正常。
+- 改动未改版本号、未打包、未推送。
+
+### 上线（2026-12-18）
+
+- 踩坑记录：
+  - 第一次授权超时：wrangler login 的 localhost:8976 回调只等约 2 分钟，超时后浏览器再点 Authorize 会连不上；
+  - 两个账号搞混：先登的 403960484@qq.com 建过 Worker 版（`https://fontdeck-stats.fdstats2026.workers.dev`，已 deploy 成功），但该账号邮箱验证一直 10034；后登的 403960468@qq.com 账号直接可部署；
+  - **`*.workers.dev` 在国内网络被墙**（DNS 污染 + 对 workers.dev 的 SNI TLS 重置，`curl --resolve` 到真实 CF IP 也 reset）；`*.pages.dev` 实测可直连（200，约 1s）。
+- 最终方案：改为 **Cloudflare Pages + Pages Functions + D1**，与 Worker 版共用 `src/worker.js`。
+  - `stats/scripts/gen-admin-html.js`：把 `src/admin.html` 转成 `src/admin-html.js` 模块（去掉对 Text 打包规则的依赖）。
+  - 新增 `stats/pages/`：`wrangler.toml`（`pages_build_output_dir="public"`、D1 绑定 `DB`、`REPORT_KEY`/`ADMIN_TOKEN`）、`functions/[[path]].js`（转给 `worker.js`）、`public/index.html`。
+  - 线上地址：`https://fontdeck-stats.pages.dev`；看板 `https://fontdeck-stats.pages.dev/admin?token=fda_8a2214c4c8046ff36cd4a8b6`。
+  - D1：`fontdeck_stats` id `218e1f63-d54c-416e-804b-e344aa008501`（账号 403960468@qq.com），表已建好；冒烟测试数据（test-deploy-check-0001）已从线上删掉。
+- 插件端 `stats.ts`：`DEFAULT_URL = "https://fontdeck-stats.pages.dev"`、`DEFAULT_KEY` 填入；本机 `data/stats.json` 只留 `{"enabled":true}`（删掉本地测试覆盖），清掉旧缓存后重启服务。
+- 实测：重启 ~10 秒后队列清空，线上 summary `{devices:1, uses:0}`；面板 reload 后顶栏显示「已装 1 台 · 使用 0 次」（来自线上）。
+- 改动未改版本号、未打包、未推送；部署步骤与坑已写入 `stats/README.md`。
+
+## 统计按钮：长按 5 秒打开看板；「328 个」挪进字体库模块（2026-12-18）
+
+用户不想记看板网址，要求：顶栏统计按钮单击仍正常弹说明/开关，长按 5 秒直接跳转看板；同时把顶栏右上角「328 个」移到字体库模块内，右上角位置让给统计按钮。
+
+- `apps/web/index.html`：
+  - `.brand` 里删掉 `<span class="count" id="count">`，`#statsPill` 成为 brand 最后一个子元素（顶栏最右）；
+  - `#pane-library` 顶部新增 `<div class="lib-meta"><span class="count" id="count">—</span></div>`（筛选条上方、靠右）；
+  - 统计弹层说明下加一行提示「长按顶部这个按钮 5 秒，可直接打开统计看板。」；
+  - `style.css?v=85 → 86`、`app.js?v=87 → 88`。
+- `apps/web/style.css`：
+  - `.stats-pill` 改为 `margin-left:auto` 靠右，高 18px、字号 10px、`user-select:none`；新增 `::after` 底部 2px 进度线，`.is-holding::after` 用 `stats-hold 5s linear` 从 0 走到 1 作为长按反馈；
+  - 新增 `.lib-meta`（flex 靠右，`padding: 0 18px 6px; margin-top:-4px`）与 `.stats-pop-hint`。
+- `apps/web/app.js`：
+  - `STATS_DASHBOARD_URL` = 线上看板地址（内嵌 admin token，长按直接打开，用户无需记网址）；
+  - `openStatsDashboard()`：iframe 内 `postMessage({tag:"__fontdeck_bridge__",type:"openUrl"})` 走桥接让 CEP 顶层用 `openURLInDefaultBrowser` 打开系统浏览器；兜底 `window.__adobe_cep__` / `window.open` / prompt；
+  - `pointerdown` 记时 5 秒（`STATS_LONG_PRESS_MS`），`pointerup/pointerleave/pointercancel/blur` 取消；长按触发后 `statsLongPressed=true`，随后的 `click` 被吞掉不再弹说明层；`contextmenu` 阻止默认。
+- 验证（安装版同步 + 面板 reload）：
+  - DOM：`#statsPill` 父节点是 `.brand` 且为最后一个子元素，显示「已装 1 台 · 使用 0 次」；`#count` 在 `#pane-library` 内显示「328 个」；截图确认布局正常。
+  - 模拟 `pointerdown` 5.3 秒：`is-holding` 出现过，收到桥接回执 `openUrlDone:https://fontdeck-stats.pages.dev/admin?token=…`，toast「已打开统计看板」，随后 `pointerup`+`click` 不会弹出说明层。
+  - 单击：`pointerdown`+`pointerup`+`click` 后说明层正常打开，点 × 关闭正常。
+- 改动未改版本号、未打包、未推送。
+
+## 「328 个」改到字体库页签文字旁（2026-12-18）
+
+用户要求数字紧挨「字体库」页签显示，形如「字体库（328 个）」，不要单独占一行。
+
+- `index.html`：删掉 `#pane-library` 顶部的 `.lib-meta` 行；`#count` 改为字体库页签按钮内的 `<span class="count" id="count"></span>`（初始为空）；`style.css?v=86→87`、`app.js?v=88→89`。
+- `style.css`：删 `.lib-meta`，改为 `.tab .count { margin-left:1px; font-size:10.5px; font-weight:500; color:inherit; opacity:.72 }`、`.tab.is-active .count { opacity:.88 }`（颜色跟随页签，选中为主色）。
+- `app.js`：`countEl.textContent` 改为 `"（" + data.total + " 个）"`（空结果 `"（0 个）"`），不再用宽屏两段式文案（避免撑坏三个页签的排布）。
+- 验证（安装版同步 + 面板 reload）：页签 `textContent` = `字体库（328 个）`，顶栏仍显示「已装 1 台 · 使用 0 次」，`.lib-meta` 已不存在；截图确认页签与筛选条间距正常。
+- 改动未改版本号、未打包、未推送。
+
+## 统计说明弹层：去掉「长按提示」和「发送开关」两行（2026-12-18）
+
+用户要求弹层里这两项不显示。
+
+- `index.html`：`#statsMask` 内删掉 `<p class="stats-pop-hint">长按顶部这个按钮 5 秒…</p>` 与整个 `<label class="stats-switch-row">…<input id="statsSwitch">…</label>`；弹层只剩标题 + 说明一段（+ 页脚占位）。
+- `app.js` 未改：所有 `statsSwitchEl` 使用处已有 `if (statsSwitchEl)` 判空，删掉节点不会报错；长按 5 秒打开看板逻辑在 pill 上，不受影响。服务端 `/api/stats/settings` 与 `stats.json` 的 enabled 开关保留（默认开启），只是面板不再提供界面开关。
+- 验证（安装版同步 + 面板 reload）：`.stats-pop-hint` / `#statsSwitch` / `.stats-switch-row` 均为 null；点统计按钮弹层只显示「匿名使用统计」+ 说明文字，截图正常；页签仍为「字体库（328 个）」。
+- 改动未改版本号、未打包、未推送。
+
+## 修复：长按 5 秒不跳转默认浏览器（2026-12-18）
+
+现象：长按统计按钮有进度线、也有「已打开统计看板」toast，但默认浏览器（夸克）没弹出；之前 CDP 测试只看了桥接回执 `openUrlDone`，被假回执骗过。
+
+- 根因（两处）：
+  1. CEP 11/12 的「用默认浏览器打开链接」接口是 `window.cep.util.openURLInDefaultBrowser(url)`，而 `bridge.js` 写的是 `window.__adobe_cep__.openURLInDefaultBrowser` —— 实测该函数为 `undefined`，被 try/catch 静默吞掉；
+  2. 桥接不管有没有真的调用成功，都回 `openUrlDone`，前端以为已打开，兜底的复制地址提示也不触发。
+- 修复（`apps/cep/js/bridge.js` 同步到 `C:\Users\6\AppData\Roaming\Adobe\CEP\extensions\com.fontdeck.panel\js\bridge.js`）：
+  - 优先调 `window.cep.util.openURLInDefaultBrowser`，不存在再退回 `__adobe_cep__.openURLInDefaultBrowser`；
+  - 只有确实调用了接口才回 `openUrlDone`，否则不回执，让前端 800ms 后走 `window.open` / 复制地址的兜底。
+- 验证：顶层页 reload 载入新 bridge.js 后，iframe 发 `openUrl` 收到 `openUrlDone`；夸克进程在调用时刻（11:39:10）被拉起并出现多个子进程，说明默认浏览器确实被启动；系统默认浏览器为 Quark（ProgId QuarkHTM）。
+- 改动未改版本号、未打包、未推送。
+
+## 发版 1.2.0（2026-12-18）
+
+用户在更新文案草稿里划掉「单击这个数字会显示统计说明；长按 5 秒…看板…导出表格」这一句，说删掉就可以发版。
+
+- 文案：`CHANGELOG.md` 删掉该句、标题去掉「（待发版）」。`build/release-notes.md` 从 CHANGELOG 1.2.0 段生成。
+- 版本号：`package.json` 1.1.9 → **1.2.0**；`apps/cep/CSXS/manifest.xml` 三处同步（ExtensionBundleVersion / Extension Version / `<Version>1.2.0.0</Version>`）。本机安装版 package.json 与 CEP 扩展 manifest 同步到 1.2.0，`/api/update/info` → `current: 1.2.0`。
+- 打包：`python scripts/build-release.py` → `FontDeck-1.2.0.zip`（150 MB）、`FontDeck-1.2.0-update.zip`（17.3 MB）。抽查：VERSION / package.json / manifest = 1.2.0，index.html `style.css?v=87`、`app.js?v=89`，`stats.ts` 在且指向 pages.dev，panel bridge.js 含 `cep.util.openURLInDefaultBrowser` 修复。
+- 发布：本机 gh.exe 已登录 woooo00，但无 git.exe，改走 GitHub REST API：建 draft（release id 487364192）→ 上传两个资产（均为 uploaded）→ PATCH `draft=false, make_latest=true`。
+  - 线上：https://github.com/woooo00/FontDeck/releases/tag/v1.2.0
+  - `/releases/latest` → tag v1.2.0。
+- 与 1.1.9 相同：代码未 push 到 main（本机无 git），tag 指向远端 main 当时的 HEAD；工作树里 1.2.0 的代码需要用户在自己机器上 push。

@@ -163,6 +163,11 @@ export interface RecoverOptions {
    * 逐字兜底恢复在极端情况下仍可用（只是文字为空，需用户粘贴）。
    */
   skipCharOcr?: boolean;
+  /**
+   * 逐字 OCR 最多认几个字（默认 16）。
+   * 逐字通道只用于字体采样和兜底，字框多的稿子上它是主要耗时来源。
+   */
+  maxCharOcr?: number;
   /** 竖排时按列分带、整列旋转识别、坐标转置聚类 */
   orientation?: Orientation;
 }
@@ -444,9 +449,49 @@ export async function recognizeScan(
   );
 
   const skipCharOcr = options.skipCharOcr === true;
-  const results: any[] = skipCharOcr
-    ? clustered.chars.map(() => ({ text: "", score: 0 }))
-    : await engine.recognizeCrops(scan.png, ocrBoxes, options.pad ?? 3, options.dumpDir ?? "");
+  /*
+   * 逐字 OCR 的上限。
+   *
+   * 每个字要跑四种视图投票（见 worker.recognize_crops），一个字 ≈ 250ms。
+   * 「Community:+63 …」这种两行小稿有 36 个字框 —— 实测 9.1 秒里几乎全
+   * 耗在逐字通道上，而整行通道早就把文字认全了，逐字结果只用来做字体
+   * 采样（最多取 5 个字）。只挑墨迹最大的若干个字去认，字体采样质量不变
+   * （采样本来也是按墨迹面积排序取前几个），耗时直接砍掉一大半。
+   */
+  const maxCharOcr = options.maxCharOcr ?? 16;
+  let results: any[];
+  if (skipCharOcr) {
+    results = clustered.chars.map(() => ({ text: "", score: 0 }));
+  } else if (clustered.chars.length > maxCharOcr) {
+    const picked = clustered.chars
+      .map((b, i) => ({ i, area: (b.r - b.l) * (b.b - b.t) }))
+      .sort((a, b) => b.area - a.area)
+      .slice(0, maxCharOcr)
+      .map((x) => x.i)
+      .sort((a, b) => a - b);
+    const got = await engine.recognizeCrops(
+      scan.png,
+      picked.map((i) => ocrBoxes[i]),
+      options.pad ?? 3,
+      options.dumpDir ?? ""
+    );
+    results = clustered.chars.map(() => ({
+      text: "",
+      score: 0,
+      /* 标成跳过，否则会被当成「认不出」弹低置信度提示 */
+      skipped: true,
+    }));
+    picked.forEach((idx, k) => {
+      if (got[k]) results[idx] = got[k];
+    });
+  } else {
+    results = await engine.recognizeCrops(
+      scan.png,
+      ocrBoxes,
+      options.pad ?? 3,
+      options.dumpDir ?? ""
+    );
+  }
 
   /* 整行识别的取图框：优先用位图算出的行带（整行全宽），
      没有 bands 时（例如旧数据 / 单独调 recognize 接口）才退回按字框合并 */
@@ -528,7 +573,7 @@ export async function recognizeScan(
       doc,
       polarity: r.polarity,
       error: r.error,
-      skipped: skipCharOcr || undefined,
+      skipped: skipCharOcr || r.skipped || undefined,
     };
   });
 
@@ -559,9 +604,17 @@ export async function recognizeScan(
     lines,
     bands,
     orientation,
-    text: chars.some((c) => c.ch)
-      ? chars.map((c) => c.ch).join("")
-      : lines.map((l) => l.text).join("\n"),
+    /*
+     * 优先用整行结果拼正文：逐字通道现在只认一部分字（提速），
+     * 拿它拼会缺字、还会把多行粘成一行。整行全都认出来了就用整行的，
+     * 有一行是空的才退回逐字拼接（逐字兜底的老行为）。
+     */
+    text:
+      lines.length > 0 && lines.every((l) => String(l.text ?? "").trim())
+        ? lines.map((l) => l.text).join("\n")
+        : chars.some((c) => c.ch)
+          ? chars.map((c) => c.ch).join("")
+          : lines.map((l) => l.text).join("\n"),
     skew: scan.skew ?? null,
     stats: {
       rows: clustered.stats.rows,

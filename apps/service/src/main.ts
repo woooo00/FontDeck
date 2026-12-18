@@ -10,6 +10,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { scanFonts, defaultFontDirs } from "../../../packages/font-core/src/scan.js";
@@ -24,7 +25,11 @@ import { renderCached } from "../../../packages/font-core/src/preview.js";
 import { recognizeScan, isSafeRecoverPath } from "../../../packages/recover/src/pipeline.js";
 import { getOcrEngine } from "../../../packages/ocr/src/client.js";
 import { matchFont } from "../../../packages/recover/src/fontMatch.js";
-import { readFontRegistry } from "../../../packages/font-core/src/registry.js";
+import {
+  buildRegistryLookup,
+  findRegistration,
+  readFontRegistry,
+} from "../../../packages/font-core/src/registry.js";
 import {
   familyKeyOf,
   stripStyleTokens,
@@ -44,7 +49,27 @@ import {
 } from "../../../packages/win-font/src/installer.js";
 import { runElevatedUninstall } from "./elevate.js";
 import type { FontFace, FontIndex } from "../../../packages/font-core/src/types.js";
+import type { FontkeHit } from "./fontke.js";
 import { checkDownloadUrl, getUpdateState, isBusy, isInstalledCopy, startUpdate } from "./updater.js";
+import {
+  bestHit,
+  checkLoginStatus,
+  downloadFont,
+  getLoginQr,
+  isLoggedIn,
+  logout,
+  searchFonts,
+  searchVariants,
+} from "./fontke.js";
+import {
+  getStatsSettings,
+  initStats,
+  isStatsEventName,
+  setStatsEnabled,
+  statsStart,
+  statsSummary,
+  statsTrack,
+} from "./stats.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "../../..");
@@ -1306,6 +1331,757 @@ function inspectFontFile(filePath: string, displayName?: string) {
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* 缺失字体分析：文档字体名 → 是否缺失 + 近似字体                         */
+/* ------------------------------------------------------------------ */
+
+function normFontName(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/\s+/g, "")
+    .replace(/[^a-z0-9\u4e00-\u9fff]/g, "");
+}
+
+/**
+ * 严格名字：只统一大小写、空白和连字符写法，**不删**标点。
+ *
+ * Illustrator 认字体是拿文档里存的 PostScript 名去精确比对的，
+ * 「LatoHeavy」和「Lato-Heavy」在它眼里是两个字体。normFontName 会把
+ * 连字符一起删掉，两边都变成 latoheavy，于是一个 AI 明确报缺失的字体
+ * 被判成「已安装」—— 面板天生比 AI 少一条，用户看到的就是
+ * 「AI 说缺，面板说装好了」。
+ *
+ * 所以「名字是否完全相同」这层判定必须用严格名，宽松名只用来归并家族。
+ */
+function strictFontName(s: string): string {
+  return String(s ?? "")
+    .toLowerCase()
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/*
+ * 字体名拆「家族 + 字重」。
+ *
+ * 为什么要拆：文档里的字体名是「家族-字重」拼起来的（NotoSans-Regular、
+ * AdobeSongStd-Light），而本机索引里家族和字重是两个字段。以前只做
+ * 整串相等比较，NotoSans-Regular 永远找不到 Noto Sans Regular，
+ * 明明装好了也报「缺失」—— 这就是面板和 AI 各说各话的根因。
+ *
+ * 只从名字**末尾**剥字重词，剥完还剩东西才算数：
+ *   NotoSans-Regular → notosans + regular
+ *   NotoSansSemiBold → notosans + semibold
+ *   Regular          → "" + regular（字重字段本身就是这个词）
+ *   Book             → book（单 token 家族名保留，别剥成空）
+ */
+const STYLE_SUFFIXES = [
+  "extralight", "ultralight", "semilight",
+  "extrabold", "ultrabold", "extrablack", "ultrablack",
+  "semibold", "demibold",
+  "regular", "normal", "medium", "light", "bold", "black", "heavy",
+  "thin", "book", "roman", "plain", "italic", "oblique",
+];
+
+function canonStyle(w: string): string {
+  switch (w) {
+    case "ultralight":
+      return "extralight";
+    case "semilight":
+      return "light";
+    case "demibold":
+      return "semibold";
+    case "ultrabold":
+      return "extrabold";
+    case "extrablack":
+    case "ultrablack":
+      return "black";
+    case "normal":
+    case "book":
+    case "roman":
+    case "plain":
+      return "regular";
+    case "oblique":
+      return "italic";
+    default:
+      return w;
+  }
+}
+
+interface NameParts {
+  family: string;
+  styles: string[];
+}
+
+/**
+ * 逐个「剥一层字重词」的中间结果，由少剥到多剥。
+ *
+ * 为什么需要全部中间态：Heavy 既可能是字重，也可能是家族名的一部分。
+ * 「LatoHeavy-Bold」剥两层会变成 family=lato + styles=[bold,heavy]，
+ * 于是要求一个同时是 Bold 又是 Heavy 的 face，必然找不到，报「没有这个字重」；
+ * 而正确解释是 family=latoheavy + style=bold。多给几层候选，谁在本机索引里
+ * 真有这个家族就用谁。
+ */
+function splitFontNameStages(name: string): NameParts[] {
+  let s = normFontName(name);
+  const styles: string[] = [];
+  const stages: NameParts[] = [{ family: s, styles: [] }];
+  for (let guard = 0; guard < 4; guard++) {
+    const hit = STYLE_SUFFIXES.find((w) => s.length >= w.length && s.endsWith(w));
+    if (!hit) break;
+    const rest = s.slice(0, s.length - hit.length);
+    if (!rest) break;
+    const cs = canonStyle(hit);
+    if (styles.indexOf(cs) < 0) styles.push(cs);
+    s = rest;
+    // 缀尾的数字字重编号（Avenir45、DIN 55）
+    stages.push({ family: s.replace(/\d+$/, ""), styles: [...styles] });
+  }
+  return stages;
+}
+
+function splitFontName(name: string): NameParts {
+  const stages = splitFontNameStages(name);
+  return stages[stages.length - 1];
+}
+
+/** 一个 face 可能同时用 family / postScriptName 表达家族，两边都收 */
+function faceFamilyKeys(f: FontFace): string[] {
+  const out = new Set<string>();
+  /* familyZh 也要收：文档里常用中文名（思源黑体），只认英文名会误报缺失 */
+  for (const n of [f.family, f.familyZh, f.postScriptName, f.fullName]) {
+    if (!n) continue;
+    /* 每一层剥法都收：「Lato Heavy」既要能按 lato 归并（文档写 Lato-Bold 时
+       家族是 Lato），也要能按 latoheavy 归并（文档写 LatoHeavy-Bold 时
+       家族是 Lato Heavy）。只收最剥到底那层，后者会找不到家族。 */
+    for (const st of splitFontNameStages(n)) {
+      const fam = st.family || normFontName(n);
+      if (fam) out.add(fam);
+    }
+  }
+  return [...out];
+}
+
+/** 这个 face 身上带哪些字重词（subfamily 优先，ps 兜底） */
+function faceStyles(f: FontFace): Set<string> {
+  const s = new Set<string>();
+  for (const n of [f.subfamily, f.subfamilyZh, f.postScriptName]) {
+    if (!n) continue;
+    for (const x of splitFontName(n).styles) s.add(x);
+  }
+  if (s.size === 0) s.add("regular");
+  return s;
+}
+
+/**
+ * 字体在这个系统上是否真的「能用」。
+ *
+ * 光有文件不算：注册表没登记（安装半途而废）时 AI 根本看不到它，
+ * 面板却一直报「已安装」—— 用户看到的就是「装完了还是缺字体」。
+ * 所以这里同时看文件是否存在、是否已登记；registered 可能是上次扫描的
+ * 旧结论，再拿实时注册表兜一次底。
+ */
+function makeFaceAvailability() {
+  let liveReg: ReturnType<typeof buildRegistryLookup> | null = null;
+  let loaded = false;
+  return (f: FontFace): boolean => {
+    if (f.health === "missing-file") return false;
+    try {
+      if (!fs.existsSync(f.filePath)) return false;
+    } catch {
+      return false;
+    }
+    if (f.registered) return true;
+    if (!loaded) {
+      loaded = true;
+      try {
+        liveReg = buildRegistryLookup(readFontRegistry());
+      } catch {
+        liveReg = null;
+      }
+    }
+    return !!(liveReg && findRegistration(liveReg, f.filePath));
+  };
+}
+
+interface MissingVerdict {
+  missing: boolean;
+  reason?: string;
+  matched?: FontFace;
+  /** 本机这个家族已有的字重，给「换近似字体」做参考 */
+  availableStyles?: string[];
+}
+
+/*
+ * 直接从文档文件里读「这份文档声明用了哪些字体」。
+ *
+ * 为什么要这条路：遍历 textFrames 只能覆盖「摆在画板上的文字」，符号里、
+ * 图形样式里、以及 AI 认为在用但 DOM 读不到的地方都会漏；而 Illustrator
+ * 自己的「缺少字体」对话框算的就是文档 XMP 里的这份清单
+ * （xmpTPg:Fonts / stFnt:fontName）。读它等于直接对齐 AI 的口径，
+ * 不再靠猜。
+ *
+ * .ai 是 PDF 容器，XMP 是文件里一段明文（不压缩），按块扫到就收工，
+ * 不会把几十兆的文件整个读进内存。
+ */
+function readXmpFontNames(filePath: string): string[] {
+  const CHUNK = 4 * 1024 * 1024;
+  const OVERLAP = 256 * 1024;
+  const MAX_BYTES = 400 * 1024 * 1024;
+
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, "r");
+  } catch {
+    return [];
+  }
+
+  const names = new Set<string>();
+  /* PDF 没有 XMP 时（老版本导出、元数据被剥），退回读 /BaseFont 资源名 */
+  const baseFonts = new Set<string>();
+  const buf = Buffer.alloc(CHUNK);
+  let carry = "";
+  let offset = 0;
+  try {
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, CHUNK, offset);
+      if (n <= 0) break;
+      offset += n;
+      const text = carry + buf.toString("utf8", 0, n);
+
+      if (baseFonts.size < 2000) {
+        const bf = /\/BaseFont\s*\/([A-Za-z0-9_+\-.,]{2,120})/g;
+        let bm: RegExpExecArray | null;
+        while ((bm = bf.exec(text))) {
+          /* 去掉子集前缀 ABCDEF+ 和逗号分隔的后缀 */
+          const raw = bm[1].replace(/^[A-Z]{6}\+/, "").split(",")[0];
+          if (raw) baseFonts.add(raw);
+        }
+      }
+
+      const begin = text.indexOf("<xmpTPg:Fonts");
+      const end = text.indexOf("</xmpTPg:Fonts>");
+      if (begin >= 0 && end > begin) {
+        const block = text.slice(begin, end);
+        const re = /<stFnt:fontName>([^<]{1,200})<\/stFnt:fontName>/g;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(block))) {
+          const nm = unescapeXml(m[1]).trim();
+          if (nm) names.add(nm);
+        }
+        break;
+      }
+      /* 标签可能被块边界切断，尾部留一截重叠区 */
+      carry = text.slice(-OVERLAP);
+      if (offset >= MAX_BYTES) break;
+    }
+  } catch {
+    /* 读不动就当没有 XMP，退回 DOM 扫描结果 */
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* ignore */
+    }
+  }
+  return names.size ? [...names] : [...baseFonts];
+}
+
+function unescapeXml(s: string): string {
+  return s
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+/** 中文家族名常带地区后缀：思源宋体 / 思源宋体 CN 是同一款 */
+const CJK_REGION_SUFFIX = /^(cn|sc|tc|hk|tw|jp|kr|gb|big5|hans|hant|jpan)$/i;
+
+/**
+ * 家族+字重能对上，但「名字」不一定对得上。
+ *
+ * Illustrator 认字体认的是 PostScript 名：文档里写 NotoSans-Regular，
+ * 本机装的这款叫 NotoSans，家族和字重都对，AI 依然报「缺少字体」。
+ * 这种情况不能报「已安装」，否则面板永远比 AI 少一条；要如实报缺失，
+ * 并给出「换成本机这一款」的动作。
+ */
+function sameNameVerdict(name: string, f: FontFace): MissingVerdict {
+  const qn = strictFontName(name);
+  const ps = strictFontName(f.postScriptName);
+  const fn = strictFontName(f.fullName);
+  if (ps && (qn === ps || fn === qn)) {
+    return { missing: false, matched: f };
+  }
+  /* 只差空格/连字符写法的也要如实报缺失：Illustrator 精确比 PostScript 名 */
+  const sameShape = ps && normFontName(f.postScriptName) === normFontName(name);
+  return {
+    missing: true,
+    reason: sameShape
+      ? `本机装的是「${f.postScriptName}」，文档要「${name}」——Illustrator 按 PostScript 名精确匹配，会把它们当成两款字体。点「换近似字体」换成本机这一款即可`
+      : `本机装的是「${f.postScriptName}」，文档要「${name}」，名字对不上 Illustrator 认不出`,
+    matched: f,
+  };
+}
+
+/** 单个文档字体名 → 是否缺失 */
+function analyzeDocFont(
+  name: string,
+  byFamily: Map<string, FontFace[]>,
+  usable: (f: FontFace) => boolean
+): MissingVerdict {
+  /*
+   * 先剥字重词，再挑「本机真有这个家族」的那一层。
+   * 少剥一层能对上就少剥 —— 「LatoHeavy-Bold」应该解释成 Lato Heavy + Bold，
+   * 而不是 Lato + Bold + Heavy（后者会要求一个不存在的双重字重）。
+   */
+  const stages = splitFontNameStages(name);
+  let parts = stages[stages.length - 1];
+  let cands: FontFace[] = [];
+  for (const st of stages) {
+    const fam = st.family || normFontName(name);
+    const hit = byFamily.get(fam);
+    if (hit && hit.length) {
+      parts = st;
+      cands = hit;
+      break;
+    }
+  }
+  const qf = parts.family || normFontName(name);
+  if (cands.length === 0) cands = byFamily.get(qf) ?? [];
+  if (cands.length === 0 && /[\u4e00-\u9fff]/.test(qf)) {
+    /* 「思源宋体」对「思源宋体 CN」：只放宽地区后缀，不碰拉丁名，避免误判 */
+    for (const [k, arr] of byFamily) {
+      if (k.length > qf.length && k.startsWith(qf) && CJK_REGION_SUFFIX.test(k.slice(qf.length))) {
+        cands = arr;
+        break;
+      }
+    }
+  }
+  if (cands.length === 0) {
+    return { missing: true, reason: "本机没有这款字体" };
+  }
+
+  /*
+   * 先认「名字完全对得上」的那个：文档里的 fontName 就是 PostScript 名时
+   * （NotoSans-Bold、HarmonyOS_Sans），直接用它，别让下面按字形数挑代表
+   * 把 HarmonyOS_Sans 挑成 Thin。
+   */
+  const qn = strictFontName(name);
+  const exact = cands.find(
+    (f) => usable(f) &&
+      (strictFontName(f.postScriptName) === qn || strictFontName(f.fullName) === qn)
+  );
+  if (exact) return { missing: false, matched: exact };
+
+  /*
+   * 同一个家族里可能混着好几个「长得像」的 face：完整版、Latin 子集、
+   * 只剩几百个字形的试用件。字形多的更可能是用户真正装的那款，
+   * 排序后先看它 —— 否则 NotoSans-Bold 会命中一个 22KB 的 Latin 子集，
+   * 面板说「已安装」，AI 里却还是缺字。
+   */
+  const ok = cands
+    .filter(usable)
+    .sort((a, b) => b.glyphCount - a.glyphCount || b.fileSize - a.fileSize);
+  if (ok.length === 0) {
+    /*
+     * 家族认出来了，但文件在、注册表没登记 —— 安装没完成。
+     * 这种情况必须算缺失，否则面板永远显示「已安装」。
+     */
+    return {
+      missing: true,
+      reason: "文件已下载，但系统没登记成功（安装没完成）",
+      matched: cands[0],
+    };
+  }
+
+  if (parts.styles.length === 0) {
+    return sameNameVerdict(name, ok[0]);
+  }
+
+  const styleHit = ok.find((f) => {
+    const have = faceStyles(f);
+    return parts.styles.every((s) => have.has(s));
+  });
+  if (styleHit) return sameNameVerdict(name, styleHit);
+
+  const avail = new Set<string>();
+  for (const f of ok) for (const s of faceStyles(f)) avail.add(s);
+  return {
+    missing: true,
+    reason: `本机有「${ok[0].family || name}」但没有这个字重（已有 ${[...avail]
+      .map((s) => s.replace(/^\w/, (c) => c.toUpperCase()))
+      .join(" / ")}）`,
+    matched: ok[0],
+    availableStyles: [...avail],
+  };
+}
+
+function rankSimilarNames(query: string): Array<{
+  key: string;
+  name: string;
+  family: string;
+  psName: string;
+  subfamily: string;
+}> {
+  const parts = splitFontName(query);
+  const qf = parts.family || normFontName(query);
+  const qStyles = new Set(parts.styles.map(canonStyle));
+  const qtokens = new Set(tokenizeFamily(query));
+  /*
+   * 中文字体缺失时优先给中文字体：以前 AdobeSongStd-Light 排第一的是
+   * Nimbus Sans D Light / Footlight MT Light 这类西文，等于没帮上忙。
+   * 判据只看「名字像不像中文」（宋/黑/楷/明/Mincho…）或名字里本身有汉字。
+   */
+  const wantsCJK =
+    /[\u4e00-\u9fff]/.test(query) || /song|hei|kai|ming|sung|mincho/i.test(query);
+  const wantsSerif = /song|serif|ming|sung|mincho|宋|明|仿宋|楷|衬线/i.test(query);
+  const wantsSans = /hei|sans|gothic|黑|哥特/i.test(query);
+
+  const out: Array<{
+    key: string; name: string; family: string; psName: string;
+    subfamily: string; score: number;
+  }> = [];
+
+  for (const g of families) {
+    const gf = splitFontName(g.family || g.name || "").family || normFontName(g.name || "");
+    if (!gf) continue;
+
+    let score = 0;
+    if (gf === qf) score = 10000;
+    else if (gf.length >= 3 && qf.length >= 3 && (gf.includes(qf) || qf.includes(gf))) {
+      score = 2000 + Math.min(gf.length, qf.length) * 2;
+    } else {
+      const nt = new Set(tokenizeFamily(g.family || g.name || ""));
+      let inter = 0;
+      for (const t of qtokens) if (nt.has(t)) inter++;
+      if (inter > 0) score = inter * 300;
+    }
+    if (score <= 0) continue;
+
+    /* 字重：全中的优先，冲突的（要 Light 给 Bold）压下去 */
+    const famStyles = new Set<string>();
+    for (const f of g.faces) for (const s of faceStyles(f)) famStyles.add(s);
+    if (qStyles.size > 0 && [...qStyles].every((s) => famStyles.has(s))) score += 400;
+    const conflict = [...qStyles].some(
+      (s) => s !== "regular" && s !== "italic" && !famStyles.has(s)
+    );
+    if (conflict) score -= 1500;
+
+    /* 字形类型：中文缺失别推纯西文（西文子集显示出来就是一片豆腐块） */
+    if (wantsSerif) {
+      score += g.category === "serif" ? 600 : g.category === "sans-serif" ? -600 : 0;
+    } else if (wantsSans) {
+      score += g.category === "sans-serif" ? 300 : 0;
+    }
+    if (wantsCJK) score += g.hasCJK ? 900 : -3000;
+
+    const rep = g.faces[0];
+    out.push({
+      key: g.key,
+      name: g.name,
+      family: g.family,
+      psName: rep?.postScriptName ?? "",
+      subfamily: rep?.subfamily ?? "",
+      score,
+    });
+  }
+
+  out.sort((a, b) => b.score - a.score);
+  return out.slice(0, 5).map(({ score: _s, ...rest }) => rest);
+}
+
+const FONT_EXTS = new Set([".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2"]);
+
+/**
+ * 解压 zip，返回里面所有字体文件的绝对路径（跳过 .url 等说明文件）。
+ *
+ * 原先直接 execFileSync("tar", ...) —— 解压器只能靠 PATH 里的 tar.exe 找到，
+ * 服务进程一旦 PATH 不完整（不是由开机启动器拉起时就是这样，实测
+ * spawnSync tar ENOENT），下载回来的字体全都卡在解压这一步。
+ *
+ * 字体包只有几百 KB，多给两条退路，任意一条通即可：
+ *   1. %SystemRoot%\System32\tar.exe —— Win10 1803+ 自带的 bsdtar
+ *      （32 位进程会被重定向到 SysWOW64，那里没有 tar，所以再试 Sysnative）
+ *   2. PATH 里的 tar —— 旧系统 / 用户自己装的
+ *   3. 安装包自带的 runtime\python 的 zipfile —— 一定存在，兜底
+ */
+function extractZipFonts(zipPath: string, outDir: string): string[] {
+  const sysRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+  const attempts: Array<{ why: string; run: () => void }> = [];
+  for (const exe of [
+    path.join(sysRoot, "System32", "tar.exe"),
+    path.join(sysRoot, "Sysnative", "tar.exe"),
+  ]) {
+    if (fs.existsSync(exe)) {
+      attempts.push({
+        why: exe,
+        run: () => execFileSync(exe, ["-xf", zipPath, "-C", outDir], { stdio: "ignore" }),
+      });
+    }
+  }
+  attempts.push({
+    why: "tar(PATH)",
+    run: () => execFileSync("tar", ["-xf", zipPath, "-C", outDir], { stdio: "ignore" }),
+  });
+  const py = [
+    path.join(ROOT, "..", "..", "runtime", "python", "python.exe"),
+    path.join(ROOT, "runtime", "python", "python.exe"),
+  ].find((p) => fs.existsSync(p));
+  if (py) {
+    attempts.push({
+      why: "python zipfile",
+      run: () =>
+        execFileSync(
+          py,
+          [
+            "-c",
+            "import sys,zipfile;zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])",
+            zipPath,
+            outDir,
+          ],
+          { stdio: "ignore" }
+        ),
+    });
+  }
+
+  const errors: string[] = [];
+  let ok = false;
+  for (const a of attempts) {
+    try {
+      a.run();
+      ok = true;
+      break;
+    } catch (e: any) {
+      errors.push(`${a.why}: ${String(e?.message ?? e)}`);
+    }
+  }
+  if (!ok) {
+    throw new Error(
+      "没有可用的解压器（tar / 自带 Python 都失败）：" + errors.join("；")
+    );
+  }
+
+  const found: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (FONT_EXTS.has(path.extname(entry.name).toLowerCase())) found.push(full);
+    }
+  };
+  walk(outDir);
+  return found;
+}
+
+/* ------------------------------------------------------------------ */
+/* 缺失字体补齐任务：下载 → 解压 → 安装 拆成可轮询的进度任务             */
+/* ------------------------------------------------------------------ */
+
+type FixJobKey = "download" | "unzip" | "install";
+
+type FixJobStep = {
+  key: FixJobKey;
+  label: string;
+  state: "pending" | "active" | "ok" | "skip" | "err";
+  detail?: string;
+};
+
+type FixJob = {
+  id: string;
+  state: "running" | "done" | "error";
+  percent: number;
+  steps: FixJobStep[];
+  result?: any;
+  error?: string;
+  at: number;
+};
+
+const fixJobs = new Map<string, FixJob>();
+let fixJobSeq = 0;
+
+function createFixJob(): FixJob {
+  const job: FixJob = {
+    id: `fj-${Date.now().toString(36)}-${++fixJobSeq}`,
+    state: "running",
+    percent: 0,
+    steps: [
+      { key: "download", label: "下载字体文件", state: "pending" },
+      { key: "unzip", label: "解压字体包", state: "pending" },
+      { key: "install", label: "安装到系统", state: "pending" },
+    ],
+    at: Date.now(),
+  };
+  /* 常驻服务里只留最近 20 个任务，别越堆越多 */
+  if (fixJobs.size >= 20) {
+    const oldest = fixJobs.keys().next().value;
+    if (oldest) fixJobs.delete(oldest);
+  }
+  fixJobs.set(job.id, job);
+  return job;
+}
+
+function fixJobStep(job: FixJob, key: FixJobKey): FixJobStep {
+  return job.steps.find((s) => s.key === key) as FixJobStep;
+}
+
+function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function finishFixJob(job: FixJob, result: any): any {
+  job.state = result && result.ok ? "done" : "error";
+  if (job.state === "done") job.percent = 100;
+  if (!(result && result.ok)) job.error = (result && result.error) || job.error || "下载安装失败";
+  job.result = result;
+  job.at = Date.now();
+  return result;
+}
+
+/**
+ * 按字客网 font id 下载并安装，全程把进度写进 job：
+ *   download 0→45%（真实字节数）  unzip 45→60%  install 60→100%
+ * 返回值与旧版 /api/fontke/fetch 的同步响应一致。
+ */
+async function runFontkeFetch(job: FixJob, id: string): Promise<any> {
+  /* --- 1. 下载 --- */
+  const stDl = fixJobStep(job, "download");
+  stDl.state = "active";
+  stDl.detail = "正在连接字客网…";
+  job.at = Date.now();
+  const dl = await downloadFont(id, (got, total) => {
+    if (total > 0) {
+      job.percent = Math.min(44, Math.round((got / total) * 45));
+      stDl.detail = `${fmtBytes(got)} / ${fmtBytes(total)}`;
+    } else {
+      job.percent = Math.max(job.percent, Math.min(30, 5 + Math.floor(got / 32768)));
+      stDl.detail = `已接收 ${fmtBytes(got)}`;
+    }
+    job.at = Date.now();
+  });
+  if (!dl.ok) {
+    stDl.state = "err";
+    stDl.detail = dl.error || "下载失败";
+    return finishFixJob(job, { ok: false, needLogin: !!dl.needLogin, error: dl.error });
+  }
+
+  const bytes = dl.bytes as Buffer;
+  stDl.state = "ok";
+  stDl.detail = `已下载 ${fmtBytes(bytes.length)}`;
+  job.percent = 45;
+  job.at = Date.now();
+
+  let fileName = String(dl.fileName || `font-${id}.ttf`).replace(/[\\/:*?"<>|]/g, "_");
+
+  const tmpDir = path.join(ROOT, "data", "uploads");
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const stamp = Date.now();
+  const tmpPath = path.join(tmpDir, `${stamp}_${fileName}`);
+  fs.writeFileSync(tmpPath, bytes);
+
+  /* 压缩包先解压再取字体，否则直接安装下载到的文件 */
+  const cleanupPaths: string[] = [tmpPath];
+  const cleanup = () => {
+    for (const c of cleanupPaths) {
+      try {
+        fs.rmSync(c, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  try {
+    /* --- 2. 解压 --- */
+    const stUnzip = fixJobStep(job, "unzip");
+    stUnzip.state = "active";
+    job.at = Date.now();
+    let toInstall: string[] = [tmpPath];
+    const isZip = bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+    if (isZip) {
+      const zipOut = path.join(tmpDir, `${stamp}_x`);
+      fs.mkdirSync(zipOut, { recursive: true });
+      cleanupPaths.push(zipOut);
+      try {
+        const inner = extractZipFonts(tmpPath, zipOut);
+        if (!inner.length) {
+          stUnzip.state = "err";
+          stUnzip.detail = "压缩包里没有字体文件";
+          return finishFixJob(job, { ok: false, error: "压缩包里没有找到字体文件" });
+        }
+        toInstall = inner;
+        stUnzip.state = "ok";
+        stUnzip.detail = `解出 ${inner.length} 个字体文件`;
+      } catch (e: any) {
+        stUnzip.state = "err";
+        stUnzip.detail = "解压失败";
+        return finishFixJob(job, { ok: false, error: "解压失败：" + (e?.message ?? "未知错误") });
+      }
+    } else {
+      stUnzip.state = "skip";
+      stUnzip.detail = "不是压缩包，直接安装";
+    }
+    job.percent = 60;
+    job.at = Date.now();
+
+    /* --- 3. 安装 --- */
+    /*
+     * 查重时把我们自己之前装过的排除掉：这样用户重新下载完整字体时，
+     * 能直接覆盖早先装到的小体积试用件（stub），而不是报「已存在同名字体」。
+     * 系统字体仍照常查重，不会被顶掉。
+     */
+    const stInstall = fixJobStep(job, "install");
+    stInstall.state = "active";
+    stInstall.detail = toInstall.length > 1 ? `0 / ${toInstall.length}` : "正在写入字体目录…";
+    job.at = Date.now();
+
+    const ourRegNames = new Set(
+      listInstalled().flatMap((r) => r.faces.map((f) => f.regName))
+    );
+    const existing = new Set(
+      readFontRegistry()
+        .map((e) => e.regName)
+        .filter((n) => !ourRegNames.has(n))
+    );
+
+    const results = [];
+    for (let i = 0; i < toInstall.length; i++) {
+      const fp = toInstall[i];
+      stInstall.detail =
+        toInstall.length > 1 ? `第 ${i + 1} / ${toInstall.length} 个` : "正在写入字体目录…";
+      job.percent = 60 + Math.round(((i + 1) / toInstall.length) * 38);
+      job.at = Date.now();
+      const r = await withFontLock(() => installFontFile(fp, { existingRegNames: existing }));
+      results.push(r);
+    }
+
+    const ok = results.every((r) => r.ok);
+    if (ok) invalidateIndex();
+    const first = results[0];
+    const failed = results.find((r) => !r.ok);
+    if (!first) {
+      stInstall.state = "err";
+      stInstall.detail = "没有可安装的字体";
+      return finishFixJob(job, { ok: false, error: "没有可安装的字体" });
+    }
+    if (ok) {
+      stInstall.state = "ok";
+      stInstall.detail = `已安装 ${results.length} 个字体文件`;
+      statsTrack("fix_download");
+      return finishFixJob(job, { ...first, installedCount: results.length });
+    }
+    stInstall.state = "err";
+    stInstall.detail = (failed && failed.error) || "安装失败";
+    return finishFixJob(job, failed ?? first);
+  } finally {
+    cleanup();
+  }
+}
+
 async function handlePost(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -1805,6 +2581,15 @@ async function handlePost(
                 /* 大小写校正：OCR 常把 s 认成 S，用行文本里那一份覆盖 */
                 text = corrText.substr(at, raw.length);
               }
+              /*
+               * 5) 单个拉丁字母不当切片。一个 E / O / Q 撑不起字体特征（几乎所有
+               *    无衬线体都长一样），却最容易被带重音的字母带偏：É 的逐字框把
+               *    重音一起框进去，OCR 只读成 E，切出来的图是「带撇的 E」去比
+               *    候选字体的「E」，必然只有 0.5 上下 —— 实测一句法语标签 8 个
+               *    切片里就有这么一颗毒片，把 Helvetica 的切片分从 0.94 拖到 0.88。
+               *    汉字单字区分度高，照旧保留（只卡 A-Za-z0-9）。
+               */
+              if (text.length < 2 && /[A-Za-z0-9]/.test(text)) continue;
               const area = bw * bh;
               out.push({ box, text, area });
             }
@@ -1977,6 +2762,7 @@ async function handlePost(
           };
         });
 
+        statsTrack("recover_scan");
         json(res, {
           ok: true,
           candidates,
@@ -2003,7 +2789,31 @@ async function handlePost(
         String(body.ps ?? body.postScriptName ?? ""),
         Number(body.weight ?? 1)
       );
+      /* 匿名统计：weight=3 是「应用到选区」，2 是恢复转曲里点「应用」，1 只是看详情不计 */
+      const w = Number(body.weight ?? 1);
+      if (ok && w >= 2) statsTrack(w === 2 ? "recover_apply" : "apply_font");
       json(res, { ok }, ok ? 200 : 400);
+      return;
+    }
+
+    /* --------------------------- 匿名使用统计 --------------------------- */
+    if (url.pathname === "/api/stats/settings") {
+      const raw = await readBody(req, 16 * 1024);
+      const body = JSON.parse(raw.toString("utf-8") || "{}");
+      json(res, { ok: true, ...setStatsEnabled(body.enabled !== false) });
+      return;
+    }
+
+    if (url.pathname === "/api/stats/track") {
+      const raw = await readBody(req, 16 * 1024);
+      const body = JSON.parse(raw.toString("utf-8") || "{}");
+      const name = String(body.name ?? "");
+      if (!isStatsEventName(name)) {
+        json(res, { ok: false, error: "unknown event" }, 400);
+        return;
+      }
+      statsTrack(name);
+      json(res, { ok: true });
       return;
     }
 
@@ -2173,7 +2983,10 @@ async function handlePost(
         });
       });
 
-      if (result.ok) invalidateIndex();
+      if (result.ok) {
+        invalidateIndex();
+        statsTrack("install_font");
+      }
       return json(res, result, result.ok ? 200 : 400);
     }
 
@@ -2211,7 +3024,10 @@ async function handlePost(
         /* ignore */
       }
 
-      if (result.ok) invalidateIndex();
+      if (result.ok) {
+        invalidateIndex();
+        statsTrack("install_font");
+      }
       return json(res, result, result.ok ? 200 : 400);
     }
 
@@ -2254,7 +3070,10 @@ async function handlePost(
           }
         }
 
-        if (done.length) invalidateIndex();
+        if (done.length) {
+          invalidateIndex();
+          statsTrack("uninstall_font");
+        }
 
         /* 失败原因落进 service.log：面板 toast 一闪而过，事后只剩状态码就查不动了 */
         if (failed.length) {
@@ -2280,8 +3099,10 @@ async function handlePost(
       const byPath = typeof body.path === "string" && body.path.trim();
       if (!byPath) {
         const result = await withFontLock(() => uninstallFont(String(body.id ?? "")));
-        if (result.ok) invalidateIndex();
-        else console.log(`[uninstall] id=${body.id} 失败：${result.error ?? "未知原因"}`);
+        if (result.ok) {
+          invalidateIndex();
+          statsTrack("uninstall_font");
+        } else console.log(`[uninstall] id=${body.id} 失败：${result.error ?? "未知原因"}`);
         return json(res, result, result.ok ? 200 : 400);
       }
 
@@ -2292,8 +3113,10 @@ async function handlePost(
           (f) => f.filePath.toLowerCase() === path.resolve(targetPath).toLowerCase()
         );
         const elev = await uninstallSystemFonts([targetPath], faces);
-        if (elev.ok) invalidateIndex();
-        else {
+        if (elev.ok) {
+          invalidateIndex();
+          statsTrack("uninstall_font");
+        } else {
           const detail = elev.files
             .filter((f) => !f.ok)
             .map((f) => `${f.path}（${f.error || "未知原因"}）`)
@@ -2307,8 +3130,10 @@ async function handlePost(
       }
 
       const result = await withFontLock(() => uninstallFontByPath(targetPath));
-      if (result.ok) invalidateIndex();
-      else console.log(`[uninstall] ${targetPath} 失败：${result.error ?? "未知原因"}`);
+      if (result.ok) {
+        invalidateIndex();
+        statsTrack("uninstall_font");
+      } else console.log(`[uninstall] ${targetPath} 失败：${result.error ?? "未知原因"}`);
       return json(res, result, result.ok ? 200 : 400);
     }
 
@@ -2323,6 +3148,163 @@ async function handlePost(
       });
       if (result.ok) invalidateIndex();
       return json(res, result, result.ok ? 200 : 400);
+    }
+
+    /* 缺失字体补齐：按字客网 font id 下载并安装（async 走进度任务，否则同步返回） */
+    if (url.pathname === "/api/fontke/fetch") {
+      const raw = await readBody(req, 64 * 1024);
+      const body = JSON.parse(raw.toString("utf-8") || "{}");
+      const id = String(body.id ?? "").trim();
+      if (!/^\d+$/.test(id)) {
+        return json(res, { ok: false, error: "font id 不合法" }, 400);
+      }
+
+      if (body.async) {
+        const job = createFixJob();
+        void runFontkeFetch(job, id).catch((e: any) => {
+          const st = job.steps.find((s) => s.state === "active");
+          if (st) {
+            st.state = "err";
+            st.detail = e?.message ?? "下载安装失败";
+          }
+          finishFixJob(job, { ok: false, error: e?.message ?? "下载安装失败" });
+        });
+        return json(res, { ok: true, job: job.id });
+      }
+
+      const job = createFixJob();
+      const result = await runFontkeFetch(job, id).catch((e: any) => {
+        finishFixJob(job, { ok: false, error: e?.message ?? "下载安装失败" });
+        return job.result;
+      });
+      const status = result && result.ok ? 200 : result && result.needLogin ? 401 : result && result.error ? 400 : 502;
+      return json(res, result, status);
+    }
+
+    /* 缺失字体分析：拿文档用到的字体名，判断哪些缺失并给出近似字体 */
+    if (url.pathname === "/api/missing/analyze") {
+      const raw = await readBody(req, 1024 * 1024);
+      const body = JSON.parse(raw.toString("utf-8") || "{}");
+      const names: string[] = Array.isArray(body.names)
+        ? body.names.map((x: any) => String(x ?? "").trim()).filter(Boolean)
+        : [];
+
+      /*
+       * 文档自己声明的字体清单（XMP）是「上次保存时」的快照，只在
+       * 面板读不到实时字体（DOM 扫不出来）时兜底。
+       *
+       * 以前是把两边取并集，结果很坑：替换完 NotoSans-Regular 但没有保存文档，
+       * XMP 里还留着老名字，重新扫描又被它补回来，用户看到「替换了 2464 处，
+       * 一扫描又出现」。DOM 是实时真值，有 DOM 就以 DOM 为准。
+       */
+      const docPath = String(body.docPath ?? "").trim();
+      const xmpNames = docPath ? readXmpFontNames(docPath) : [];
+      const liveNames = names.length ? names : xmpNames;
+      const allNames: string[] = [];
+      const seenName = new Set<string>();
+      for (const n of liveNames) {
+        const key = normFontName(n);
+        if (!key || seenName.has(key)) continue;
+        seenName.add(key);
+        allNames.push(n);
+      }
+
+      const idx = index ?? loadIndex();
+      const usable = makeFaceAvailability();
+
+      /* AI 视角的字体清单（app.textFonts 的 name 集合），为空就退回只按文件判定 */
+      const aiFontsRaw: string[] = Array.isArray(body.aiFonts)
+        ? body.aiFonts.map((x: any) => String(x ?? "").trim()).filter(Boolean)
+        : [];
+      const aiNameSet = aiFontsRaw.length
+        ? new Set(aiFontsRaw.map((n) => strictFontName(n)))
+        : null;
+
+      /* 家族 → faces。文档名与索引的家族字段写法不同（有无空格/连字符），
+       * 统一拆成「家族 + 字重」后按家族归并再比字重，避免整串相等比不过。 */
+      const byFamily = new Map<string, FontFace[]>();
+      for (const f of idx.faces) {
+        for (const k of faceFamilyKeys(f)) {
+          const arr = byFamily.get(k);
+          if (!arr) byFamily.set(k, [f]);
+          else if (arr.indexOf(f) < 0) arr.push(f);
+        }
+      }
+
+      const items = allNames.map((name) => {
+        const v = analyzeDocFont(name, byFamily, usable);
+        /*
+         * AI 自己认不认得这个名字（app.textFonts 里的名字）。
+         *
+         * 这是面板和字符面板对不上的主要来源：AI 装了但文件索引没扫到的
+         * （Adobe Fonts、别的字体目录），或者文件刚装好但 AI 还没加载 ——
+         * 后者在字符面板里就是一个星号。只按本机文件判定时，面板会说
+         * 「都装好了」，AI 却还打着星，谁也说服不了谁。
+         */
+        const aiKnows = aiNameSet
+          ? aiNameSet.has(strictFontName(name)) ||
+            aiNameSet.has(normFontName(name))
+          : null;
+        return {
+          name,
+          missing: v.missing,
+          aiKnows,
+          reason: v.reason ?? "",
+          matched: v.matched
+            ? {
+                family: v.matched.family,
+                subfamily: v.matched.subfamily,
+                psName: v.matched.postScriptName,
+                fileName: v.matched.fileName,
+              }
+            : null,
+          similar: v.missing ? rankSimilarNames(name) : [],
+        };
+      });
+
+      /*
+       * 诊断落盘：把「AI 报上来的原始名字 + 本机判定」记一行。
+       *
+       * 「面板说已装、AI 里还是缺」这类扯皮，光看截图永远分不清是
+       * ①AI 报的名字和我们以为的不一样（哪怕只差一个连字符）、
+       * ②名字一样但这台机器确实没有、
+       * ③词表根本没扫到那段文字。
+       * 有了这一行日志，一眼能看出是哪种，不用再靠猜。
+       */
+      try {
+        const dataDir = path.join(ROOT, "data");
+        fs.mkdirSync(dataDir, { recursive: true });
+        fs.appendFileSync(
+          path.join(dataDir, "missing-scan.log"),
+          JSON.stringify({
+            at: new Date().toISOString(),
+            docPath,
+            live: names.length,
+            xmp: xmpNames.length,
+            ai: aiFontsRaw.length,
+            items: items.map((i) => ({
+              name: i.name,
+              missing: i.missing,
+              aiKnows: i.aiKnows,
+              ps: i.matched?.psName ?? "",
+              family: i.matched?.family ?? "",
+              sub: i.matched?.subfamily ?? "",
+              reason: i.reason,
+            })),
+          }) + "\n",
+          "utf8"
+        );
+      } catch {
+        /* 日志写不进去不影响主流程 */
+      }
+
+      statsTrack("fix_scan");
+      return json(res, {
+        ok: true,
+        docCount: allNames.length,
+        sources: { xmp: xmpNames.length, scan: names.length, hasDocPath: !!docPath },
+        items,
+      });
     }
 
     json(res, { error: "not found" }, 404);
@@ -2557,6 +3539,20 @@ function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     return;
   }
 
+  /* 匿名使用统计：首页两个数字（已装设备数 / 使用次数） */
+  if (url.pathname === "/api/stats/summary") {
+    void statsSummary()
+      .then((s) => json(res, { ok: true, ...s }))
+      .catch((e: any) => json(res, { ok: false, error: e?.message ?? "统计获取失败" }, 500));
+    return;
+  }
+
+  /* 匿名使用统计：读开关（写走 POST /api/stats/settings） */
+  if (url.pathname === "/api/stats/settings") {
+    json(res, { ok: true, ...getStatsSettings() });
+    return;
+  }
+
   /* 安装台账 */
   if (url.pathname === "/api/installed") {
     const ledger = readLedger();
@@ -2735,6 +3731,88 @@ function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     return;
   }
 
+  /* ------------------------------------------------------------------ */
+  /* 缺失字体自动补齐：字客网搜索 / 扫码登录 / 下载                        */
+  /* ------------------------------------------------------------------ */
+
+  if (url.pathname === "/api/fontke/search") {
+    const q = String(url.searchParams.get("q") ?? "").trim();
+    if (!q) return json(res, { ok: false, error: "缺少 q 参数" }, 400);
+    void (async () => {
+      /* 一个缺失字体名拆多个候选检索词，结果合并去重后再挑 best */
+      const variants = searchVariants(q);
+      const all: FontkeHit[] = [];
+      const seenIds = new Set<string>();
+      for (const v of variants) {
+        try {
+          const hits = await searchFonts(v);
+          for (const h of hits) {
+            if (!seenIds.has(h.id)) {
+              seenIds.add(h.id);
+              all.push(h);
+            }
+          }
+        } catch {
+          /* 某个变体被反爬/无结果，不影响其它变体 */
+        }
+      }
+      json(res, { ok: true, query: q, count: all.length, items: all, best: bestHit(q, all) });
+    })().catch((e: any) => {
+      json(res, { ok: false, error: e?.message ?? "搜索失败" }, 502);
+    });
+    return;
+  }
+
+  /* 缺失字体补齐进度：面板在下载/解压/安装期间轮询这个 */
+  if (url.pathname === "/api/fontke/progress") {
+    const jobId = String(url.searchParams.get("id") ?? "").trim();
+    const job = fixJobs.get(jobId);
+    if (!job) {
+      json(res, { ok: false, error: "任务不存在或已过期" }, 404);
+      return;
+    }
+    json(res, { ok: true, job });
+    return;
+  }
+
+  if (url.pathname === "/api/fontke/login/qr") {
+    void getLoginQr()
+      .then((png) => {
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+        });
+        res.end(png);
+      })
+      .catch((e: any) => {
+        json(res, { ok: false, error: e?.message ?? "取二维码失败" }, 502);
+      });
+    return;
+  }
+
+  if (url.pathname === "/api/fontke/login/status") {
+    void checkLoginStatus()
+      .then((s) => {
+        json(res, { ok: true, ...s });
+      })
+      .catch((e: any) => {
+        json(res, { ok: false, error: e?.message ?? "查询登录状态失败" }, 502);
+      });
+    return;
+  }
+
+  if (url.pathname === "/api/fontke/login/check") {
+    void isLoggedIn()
+      .then((loggedIn) => {
+        json(res, { ok: true, loggedIn });
+      })
+      .catch((e: any) => {
+        json(res, { ok: false, error: e?.message ?? "查询登录状态失败" }, 502);
+      });
+    return;
+  }
+
   /* 其余走静态资源 */
   serveStatic(res, url.pathname);
 }
@@ -2781,6 +3859,16 @@ function listen(port: number, attempt = 0): void {
     /* Origin 校验要跟实际端口对齐（测试时会用别的端口起实例） */
     activePort = port;
     const idx = loadIndex();
+
+    /* 匿名使用统计：设备标识 + 本地队列只在 data/ 下，启动后后台定时上报 */
+    let appVersion = "";
+    try {
+      appVersion = String(JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf-8")).version || "");
+    } catch {
+      /* 读不到版本号不影响其它功能 */
+    }
+    initStats(ROOT, { version: appVersion });
+    statsStart();
 
     /* 空闲检查：没人用就自己退，面板下次打开会自动拉起 */
     const idleTimer = setInterval(() => {

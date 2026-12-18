@@ -723,6 +723,17 @@
     } catch (e) {}
   }
 
+  /** 匿名统计打点：只发事件名，是否真的记由服务端按开关决定；失败静默 */
+  function statsTrack(name) {
+    try {
+      fetch(API + "/api/stats/track", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name }),
+      }).catch(function () {});
+    } catch (e) {}
+  }
+
   function paintFav() {
     favGrid.innerHTML = "";
     /* 重绘会丢掉旧节点，展开引用一起清掉 */
@@ -993,15 +1004,13 @@
             '<div class="empty">没有匹配的字体。换个关键词，或清掉筛选。</div>';
           setStatus("");
           state.done = true;
-          countEl.textContent = "0";
+          countEl.textContent = "（0 个）";
           return;
         }
 
         render(data.items);
-        countEl.textContent =
-          window.innerWidth < 720
-            ? data.total + " 个"
-            : data.total + " 个家族 · " + data.faceTotal + " 个字体";
+        /* 跟在「字体库」页签后面显示：字体库（328 个） */
+        countEl.textContent = "（" + data.total + " 个）";
 
         if (state.offset >= data.total) {
           state.done = true;
@@ -2110,10 +2119,11 @@
     document.body.setAttribute("data-pane", pane);
     document.getElementById("pane-library").hidden = pane !== "library";
     document.getElementById("pane-recover").hidden = pane !== "recover";
+    document.getElementById("pane-fix").hidden = pane !== "fix";
     /* 切回字体库时刷一次常用：刚在恢复里用过的字体应该已经排上来了 */
     if (pane === "library") loadFav();
-    /* 切到恢复页时顺手探一次桥，晚一点跑，避开面板刚打开时的忙 */
-    if (pane === "recover") setTimeout(bridgeSelfCheck, 700);
+    /* 切到恢复页 / 字体找回时顺手探一次桥，晚一点跑，避开面板刚打开时的忙 */
+    if (pane === "recover" || pane === "fix") setTimeout(bridgeSelfCheck, 700);
   }
 
   Array.prototype.forEach.call(tabs, function (t) {
@@ -2124,6 +2134,7 @@
 
   /* #recover 直接打开恢复面板，方便收藏和分享 */
   if (location.hash === "#recover") switchPane("recover");
+  else if (location.hash === "#fix") switchPane("fix");
   else document.body.setAttribute("data-pane", "library");
 
   /* 吸顶偏移不能写死。实测顶栏高 87.5px，而 tabs 的 top 写的是 92px ——
@@ -2512,7 +2523,20 @@
       .then(function (d) {
         if (!d || !d.ok) throw new Error((d && d.error) || "识别失败");
         recChars = d.chars;
-        recLines = d.lines || [];
+        /*
+         * 只留真正有字的行。服务端偶尔会多给一条空行（比如大写字母上方
+         * 重音自己成了一条带：FD-20261217-153721 的 É 撇），空行没有文字、
+         * 没法恢复，还让「整行识别结果」多出一个空行 —— 输入框是 textarea，
+         * 按 HTML 规矩会吞掉内容开头的那一个换行，于是框里 3 行、
+         * recLines 4 行，后面按 li 对行号时整串错开一位：
+         * 第 1 行文字配到「只有重音的窄带」的框，字体比对的整行图根本不是
+         * 那行字，候选全被倾斜/角度门槛淘汰 → 静默退回兜底分（全 0.75 上下、
+         * Top1 变成 Showcard Gothic 这种风马牛不相及的字体）；恢复也照错位
+         * 的位置、字号摆框。所以在这里直接对齐，框和文字一一对应。
+         */
+        recLines = (d.lines || []).filter(function (l) {
+          return l && String(l.text || "").trim();
+        });
         recScan = d;
         /* 新一轮识别：上一轮的分段（尤其自动拆的）必须清掉，否则会拿旧段落点恢复 */
         recSegments = null;
@@ -2589,7 +2613,10 @@
      * 西文逐字切框必然错（字母不等宽、空格无轮廓），只有整行识别能拿到
      * 带空格的完整句子；中文整行识别的置信度（0.82~0.93）也高于逐字（0.4~0.5）。
      */
-    var lines = d.lines || [];
+    /* 和 recLines 用同一套过滤：有字的行才显示、才和下面 li 对齐 */
+    var lines = (d.lines || []).filter(function (l) {
+      return l && String(l.text || "").trim();
+    });
     var lineText = lines
       .map(function (l) {
         return l.text || "";
@@ -3336,6 +3363,47 @@
     });
   }
 
+  /**
+   * 把输入框里的每行文字，配到 recLines 里对应的那一行（带 box / doc）。
+   * 正常情况行数一致、逐行对齐；用户改过字就按文字找同名的行；
+   * 行数对不上（删了一行、又改了一行）时按顺序取还没用过的行，至少不整体错位。
+   * 返回 [{ text, line }]，空行直接跳过。
+   */
+  function pairLineRows(uiTexts) {
+    var out = [];
+    if (!recLines || !recLines.length) return out;
+    var used = {};
+    function take(text, li) {
+      var i;
+      for (i = 0; i < recLines.length; i++) {
+        if (!used[i] && String(recLines[i].text || "").trim() === text) {
+          used[i] = 1;
+          return recLines[i];
+        }
+      }
+      for (i = li; i < recLines.length; i++) {
+        if (!used[i]) {
+          used[i] = 1;
+          return recLines[i];
+        }
+      }
+      for (i = 0; i < recLines.length; i++) {
+        if (!used[i]) {
+          used[i] = 1;
+          return recLines[i];
+        }
+      }
+      return null;
+    }
+    for (var k = 0; k < uiTexts.length; k++) {
+      var t = String(uiTexts[k] || "").trim();
+      if (!t) continue;
+      var ln = take(t, k);
+      if (ln) out.push({ text: t, line: ln });
+    }
+    return out;
+  }
+
   /** 猜原稿字体。慢（2 秒级），所以独立异步跑，不挡识别结果 */
   function doMatchFont(rec) {
     var host = document.getElementById("recFontBox");
@@ -3374,15 +3442,14 @@
     var lineEl = document.getElementById("recLineText");
     if (lineEl && recLines && recLines.length) {
       var uiTexts = String(lineEl.value || "").split(/\r?\n/);
+      var pairs = pairLineRows(uiTexts);
       var lineRows = [];
-      for (var li = 0; li < recLines.length; li++) {
-        var ln = recLines[li];
+      for (var pi = 0; pi < pairs.length; pi++) {
+        var ln = pairs[pi].line;
         if (!ln || !ln.box) continue;
-        var oneText = String(uiTexts[li] || ln.text || "").trim();
-        if (!oneText) continue;
         var lb = ln.box;
         lineRows.push({
-          text: oneText,
+          text: pairs[pi].text,
           box: [lb.l, lb.t, lb.r, lb.b],
           weight: (lb.r - lb.l) * (lb.b - lb.t),
         });
@@ -3700,13 +3767,13 @@
     var lineEl = fromLine ? null : document.getElementById("recLineText");
     if (lineEl && recLines && recLines.length) {
       var texts = String(lineEl.value || "").split(/\r?\n/);
-      for (var li = 0; li < texts.length; li++) {
-        if (!texts[li]) continue;
-        var ln = recLines[li] || recLines[0];
+      var pairs = pairLineRows(texts);
+      for (var pi = 0; pi < pairs.length; pi++) {
+        var ln = pairs[pi].line;
         if (!ln || !ln.doc) continue;
         items.push({
-          ch: texts[li],
-          row: li,
+          ch: pairs[pi].text,
+          row: pi,
           x: round2(ln.doc.x),
           y: round2(ln.doc.y),
           w: round2(ln.doc.w),
@@ -4054,8 +4121,819 @@
 
   window.addEventListener("hashchange", openFromHash);
 
+  /* ---------------- 字体找回 ---------------- */
+
+  var fixScanBtn = document.getElementById("fixScanBtn");
+  var fixStatusEl = document.getElementById("fixStatus");
+  var fixListEl = document.getElementById("fixList");
+  var fixQrMask = document.getElementById("fixQrMask");
+  var fixQrImg = document.getElementById("fixQrImg");
+  var fixQrState = document.getElementById("fixQrState");
+  var fixQrClose = document.getElementById("fixQrClose");
+  var fixQrCancel = document.getElementById("fixQrCancel");
+
+  var fixRows = [];
+  var fixQrTimer = null;
+  var fixQrStop = null;
+
+  function fixJson(url, init) {
+    return fetch(API + url, init).then(function (r) {
+      return r.text().then(function (t) {
+        var d = null;
+        try {
+          d = JSON.parse(t);
+        } catch (e) {
+          d = null;
+        }
+        if (!d) throw new Error("接口返回异常（HTTP " + r.status + "）");
+        return d;
+      });
+    });
+  }
+
+  function fixSetStatus(text, isErr) {
+    fixStatusEl.textContent = text || "";
+    fixStatusEl.classList.toggle("is-err", !!isErr);
+  }
+
+  function safeJsx(s) {
+    return String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  }
+
+  function setRow(entry, state, sub, isOk, isErr) {
+    entry.stateEl.textContent = state;
+    entry.stateEl.classList.remove("is-ok", "is-err");
+    if (isOk) entry.stateEl.classList.add("is-ok");
+    if (isErr) entry.stateEl.classList.add("is-err");
+    if (typeof sub !== "undefined") entry.subEl.textContent = sub;
+  }
+
+  /* ---- 补齐步骤条：搜索 → 登录 → 下载 → 解压 → 安装 → 回填 → 完成 ---- */
+
+  var FIX_STEP_DEFS = [
+    { key: "search", label: "搜索字客网" },
+    { key: "login", label: "登录验证" },
+    { key: "download", label: "下载字体文件" },
+    { key: "unzip", label: "解压字体包" },
+    { key: "install", label: "安装到系统" },
+    { key: "replace", label: "回填文档文字" },
+    { key: "done", label: "完成" },
+  ];
+
+  function fixStepsInit(entry) {
+    if (entry.prog && entry.prog.parentNode) entry.prog.parentNode.removeChild(entry.prog);
+    var prog = document.createElement("div");
+    prog.className = "fix-prog";
+    prog.innerHTML =
+      '<div class="fix-bar"><div class="fix-bar-in"></div></div>' +
+      '<div class="fix-bar-meta"><span class="fix-cur">准备中…</span><span class="fix-pct">0%</span></div>' +
+      '<div class="fix-steps"></div>';
+    var wrap = prog.querySelector(".fix-steps");
+    entry.steps = {};
+    FIX_STEP_DEFS.forEach(function (d) {
+      var li = document.createElement("div");
+      li.className = "fix-step is-pending";
+      li.innerHTML =
+        '<span class="fix-step-ico"></span>' +
+        '<span class="fix-step-label">' +
+        esc(d.label) +
+        '</span><span class="fix-step-detail"></span>';
+      wrap.appendChild(li);
+      entry.steps[d.key] = {
+        li: li,
+        label: d.label,
+        detail: li.querySelector(".fix-step-detail"),
+      };
+    });
+    entry.prog = prog;
+    entry.barEl = prog.querySelector(".fix-bar-in");
+    entry.curEl = prog.querySelector(".fix-cur");
+    entry.pctEl = prog.querySelector(".fix-pct");
+    entry.curKey = null;
+    /* 已经展开了「换近似字体」浮层的话，步骤条插在它前面 */
+    var simPanel = entry.row.querySelector(".fix-sim-panel");
+    if (simPanel) entry.row.insertBefore(prog, simPanel);
+    else entry.row.appendChild(prog);
+  }
+
+  /* 单个步骤状态：pending / active / ok / skip / err */
+  function fixStep(entry, key, state, detail) {
+    var s = entry.steps && entry.steps[key];
+    if (!s) return;
+    s.li.className = "fix-step is-" + state;
+    if (typeof detail !== "undefined") s.detail.textContent = detail || "";
+    if (state === "active") {
+      entry.curKey = key;
+      if (entry.curEl) entry.curEl.textContent = s.label + "…";
+    }
+  }
+
+  function fixPct(entry, pct, cur) {
+    var p = Math.max(0, Math.min(100, Math.round(pct)));
+    if (entry.barEl) entry.barEl.style.width = p + "%";
+    if (entry.pctEl) entry.pctEl.textContent = p + "%";
+    if (cur && entry.curEl) entry.curEl.textContent = cur;
+  }
+
+  /* 结束整条补齐流程：成功 → 按钮锁死成「已完成」，点它不会再跑一遍；
+     失败 → 按钮变「重试」可再点 */
+  function fixFinish(entry, ok) {
+    entry.busy = false;
+    entry.simBtn.disabled = false;
+    if (ok) {
+      entry.done = true;
+      entry.dlBtn.disabled = true;
+      entry.dlBtn.textContent = "已完成";
+    } else {
+      entry.dlBtn.disabled = false;
+      entry.dlBtn.textContent = "重试";
+    }
+  }
+
+  function fixFail(entry, e) {
+    var msg = (e && e.message) || String(e || "下载安装失败");
+    if (entry.curKey) fixStep(entry, entry.curKey, "err", msg);
+    if (entry.prog) entry.prog.classList.add("is-err");
+    setRow(entry, "失败", msg, false, true);
+    fixFinish(entry, false);
+  }
+
+  function renderFixRows(items) {
+    fixListEl.innerHTML = "";
+    fixRows = [];
+    if (!items.length) {
+      fixListEl.innerHTML =
+        '<div class="fix-empty">当前文档没有缺失字体。如果 Illustrator 自己的「缺少字体」对话框还列着，重启一次 Illustrator 再扫。</div>';
+      return;
+    }
+
+    items.forEach(function (it) {
+      var row = document.createElement("div");
+      row.className = "fix-row";
+      row.innerHTML =
+        '<div class="fix-name">' +
+        esc(it.name) +
+        '<div class="fix-sub">未处理</div></div>' +
+        '<span class="fix-state">缺失</span>' +
+        '<button class="btn fix-dl" type="button">去下载</button>' +
+        '<button class="btn fix-sim" type="button">换近似字体</button>';
+      fixListEl.appendChild(row);
+
+      var entry = {
+        name: it.name,
+        similar: it.similar || [],
+        row: row,
+        stateEl: row.querySelector(".fix-state"),
+        subEl: row.querySelector(".fix-sub"),
+        dlBtn: row.querySelector(".fix-dl"),
+        simBtn: row.querySelector(".fix-sim"),
+        busy: false,
+        done: false,
+        steps: null,
+        prog: null,
+        curKey: null,
+      };
+      /* 服务端给的原因（没有这个字重 / 只有文件没登记 / 本机没这款）比「未处理」有用 */
+      if (it.reason) {
+        entry.subEl.textContent = it.reason;
+        entry.subEl.title = it.reason;
+      }
+      entry.dlBtn.addEventListener("click", function () {
+        if (entry.busy || entry.done) return;
+        fixDownload(entry);
+      });
+      entry.simBtn.addEventListener("click", function () {
+        if (entry.busy) return;
+        toggleSimilar(entry);
+      });
+      fixRows.push(entry);
+    });
+  }
+
+  function fixScan() {
+    fixScanBtn.disabled = true;
+    fixScanBtn.textContent = "扫描中…";
+    fixSetStatus("");
+    fixListEl.innerHTML = "";
+
+    evalJsx("fdDocFonts()", 20000)
+      .then(function (o) {
+        if (!o || o.ok === false) {
+          fixScanBtn.disabled = false;
+          fixScanBtn.textContent = "扫描缺失字体";
+          fixSetStatus(
+            (o && o.error) || "读取文档字体失败，请确认 Illustrator 已重启并打开文档",
+            true
+          );
+          return;
+        }
+        var names = (o.names || []).slice();
+        var docPath = o.path || "";
+        /* AI 自己的字体清单：判定基准跟着 AI 走，才能跟字符面板对上 */
+        var aiFonts = null;
+        return evalJsx("fdFontRegistry()", 15000)
+          .then(function (reg) {
+            if (reg && reg.ok && reg.names) aiFonts = reg.names;
+            /* 拿不到不影响主流程，退回「只按本机文件判定」 */
+          })
+          .catch(function () {
+            /* 面板还没重开、宿主里没有这个函数时也会走到这儿：照样继续扫 */
+          })
+          .then(function () {
+            return {
+              names: names,
+              docPath: docPath,
+              aiFonts: aiFonts,
+              unread: o.unread || 0,
+              unreadSamples: o.unreadSamples || [],
+            };
+          });
+      })
+      .then(function (ctx) {
+        var names = ctx.names;
+        var docPath = ctx.docPath;
+        if (!names.length && !docPath) {
+          fixScanBtn.disabled = false;
+          fixScanBtn.textContent = "重新扫描";
+          fixSetStatus("文档里没读到字体，确认有文字内容后再扫。");
+          return;
+        }
+        return fixJson("/api/missing/analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ names: names, docPath: docPath, aiFonts: ctx.aiFonts || [] }),
+        }).then(function (d) {
+          fixScanBtn.disabled = false;
+          fixScanBtn.textContent = "重新扫描";
+          var missing = (d && d.items ? d.items : []).filter(function (x) {
+            return x.missing;
+          });
+          var total = (d && d.docCount) || names.length;
+          /* 有字但读不出字体名的段落：AI 里九十有八九显示成「XX*」。
+             以前这里静默丢掉，用户看到的就是「AI 说缺字体，面板说都装好了」。 */
+          var unread = ctx.unread || 0;
+          var unreadTip = unread
+            ? "；另有 " + unread + " 段文字读不出字体名（" +
+              ((ctx.unreadSamples && ctx.unreadSamples[0]) || "有字无字体名") +
+              "…），多半就是缺失字体，可在 AI 里选中那段看字符面板"
+            : "";
+          /* 文件在、AI 却还没加载：装了字体没重启 AI 的典型症状，字符面板会打 * */
+          var notLoaded = (d && d.items ? d.items : []).filter(function (x) {
+            return !x.missing && x.aiKnows === false;
+          });
+          var notLoadedTip = notLoaded.length
+            ? "；" + notLoaded.length + " 个已装但 AI 还没加载（" +
+              notLoaded.map(function (x) { return x.name; }).join("、") +
+              "），重启一次 Illustrator 星号就没了"
+            : "";
+          fixSetStatus(
+            (missing.length
+              ? "文档用到 " + total + " 个字体，其中 " + missing.length + " 个缺失："
+              : "文档用到 " + total + " 个字体，都装好了。") + unreadTip + notLoadedTip
+          );
+          renderFixRows(missing);
+        });
+      })
+      .catch(function (e) {
+        fixScanBtn.disabled = false;
+        fixScanBtn.textContent = "扫描缺失字体";
+        fixSetStatus(e.message, true);
+      });
+  }
+
+  function toggleSimilar(entry) {
+    var old = entry.row.querySelector(".fix-sim-panel");
+    if (old) {
+      old.remove();
+      return;
+    }
+    if (!entry.similar.length) {
+      setRow(entry, "无近似", "本机没找到相近的已装字体", false, true);
+      return;
+    }
+
+    var panel = document.createElement("div");
+    panel.className = "fix-sim-panel";
+    entry.similar.forEach(function (s) {
+      var line = document.createElement("div");
+      line.className = "fix-sim-line";
+      line.innerHTML =
+        '<span class="fix-sim-name">' +
+        esc(s.name) +
+        (s.subfamily
+          ? ' <span class="fix-sim-sub">' + esc(s.subfamily) + "</span>"
+          : "") +
+        '</span><button class="btn" type="button">应用</button>';
+      line.querySelector("button").addEventListener("click", function () {
+        applySimilar(entry, s);
+      });
+      panel.appendChild(line);
+    });
+    entry.row.appendChild(panel);
+  }
+
+  function applySimilar(entry, s) {
+    entry.simBtn.disabled = true;
+    setRow(entry, "替换中…", "换到 " + s.name);
+    evalJsx(
+      'fdReplaceDocFont("' + safeJsx(entry.name) + '","' + safeJsx(s.psName || s.name) + '")',
+      30000
+    )
+      .then(function (o) {
+        entry.simBtn.disabled = false;
+        var panel = entry.row.querySelector(".fix-sim-panel");
+        if (panel) panel.remove();
+        if (o && o.ok) {
+          if (o.changed > 0) {
+            setRow(entry, "完成", "已换 " + o.changed + " 处到 " + s.name, true);
+            toast("已换到近似字体 " + s.name);
+            statsTrack("fix_similar");
+          } else {
+            /* 一处都没换成，就不是「完成」——用户会以为字体已经换好了。
+               常见原因：文档里这段文字在组/符号/隐藏图层里没被覆盖，
+               或者它其实已经是别的字体名（只是 AI 的缺失字体弹窗还列着）。 */
+            setRow(
+              entry,
+              "未替换",
+              "文档里没有用这个名字的文字，什么都没改；可先在 AI 里选中那段文字再试",
+              false,
+              true
+            );
+          }
+        } else {
+          setRow(entry, "失败", (o && o.error) || "替换失败", false, true);
+        }
+      })
+      .catch(function (e) {
+        entry.simBtn.disabled = false;
+        setRow(entry, "失败", e.message, false, true);
+      });
+  }
+
+  function showQrLogin() {
+    fixQrMask.classList.add("is-open");
+    fixQrState.textContent = "正在获取二维码…";
+    fixQrState.classList.remove("is-ok", "is-err");
+    fixQrImg.src = "/api/fontke/login/qr?t=" + Date.now();
+
+    return new Promise(function (resolve, reject) {
+      var stopped = false;
+      var count = 0;
+
+      function stop(ok, msg) {
+        if (stopped) return;
+        stopped = true;
+        clearTimeout(fixQrTimer);
+        fixQrStop = null;
+        fixQrMask.classList.remove("is-open");
+        if (ok) resolve();
+        else reject(new Error(msg || "登录已取消"));
+      }
+
+      fixQrStop = stop;
+
+      (function poll() {
+        fixQrTimer = setTimeout(function () {
+          if (stopped) return;
+          count++;
+          fixJson("/api/fontke/login/status")
+            .then(function (d) {
+              if (stopped) return;
+              if (d && d.ok && d.state === "success") {
+                fixQrState.textContent = "登录成功，继续补齐…";
+                fixQrState.classList.add("is-ok");
+                setTimeout(function () {
+                  stop(true);
+                }, 600);
+                return;
+              }
+              if (d && d.ok && d.state === "confirming") {
+                fixQrState.textContent = "已扫码，正在确认登录（约 5 秒）…";
+                fixQrState.classList.remove("is-err");
+              } else if (d && d.ok && d.state === "scanned") {
+                fixQrState.textContent = "已扫码，请在手机上确认";
+                fixQrState.classList.remove("is-err");
+              }
+              if (count >= 75) {
+                fixQrState.textContent = "登录超时，请重试";
+                fixQrState.classList.add("is-err");
+                setTimeout(function () {
+                  stop(false, "登录超时");
+                }, 800);
+                return;
+              }
+              poll();
+            })
+            .catch(function () {
+              if (stopped) return;
+              if (count >= 75) {
+                stop(false, "登录超时");
+              } else {
+                poll();
+              }
+            });
+        }, 1600);
+      })();
+    });
+  }
+
+  function fixCloseQr() {
+    if (fixQrStop) {
+      fixQrStop(false, "登录已取消");
+    } else {
+      clearTimeout(fixQrTimer);
+      fixQrMask.classList.remove("is-open");
+    }
+  }
+
+  fixQrClose.addEventListener("click", function () {
+    fixCloseQr();
+  });
+  fixQrCancel.addEventListener("click", function () {
+    fixCloseQr();
+  });
+  fixQrMask.addEventListener("click", function (e) {
+    if (e.target === fixQrMask) fixCloseQr();
+  });
+
+  function ensureLogin() {
+    return fixJson("/api/fontke/login/check").then(function (d) {
+      if (d && d.ok && d.loggedIn) return;
+      return showQrLogin();
+    });
+  }
+
+  /* 调服务端异步补齐任务并轮询进度：download / unzip / install 的真实状态写进步骤条 */
+  function fixFetchJob(entry, hit) {
+    return fixJson("/api/fontke/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: hit.id, async: true }),
+    }).then(function (r) {
+      if (!r || !r.ok || !r.job) {
+        /* 兼容：服务端直接回了同步结果（没有 job 字段） */
+        if (r && r.ok && r.record) return r;
+        if (r && r.needLogin) throw new Error("登录态已失效，请重新点一次「去下载」");
+        throw new Error((r && r.error) || "下载安装失败");
+      }
+      return new Promise(function (resolve, reject) {
+        var stopped = false;
+        function settle(ok, val) {
+          if (stopped) return;
+          stopped = true;
+          if (ok) resolve(val);
+          else reject(val);
+        }
+        function poll() {
+          fixJson("/api/fontke/progress?id=" + encodeURIComponent(r.job))
+            .then(function (d) {
+              if (stopped) return;
+              if (!d || !d.ok || !d.job) {
+                settle(false, new Error((d && d.error) || "查询补齐进度失败"));
+                return;
+              }
+              var job = d.job;
+              fixApplyJob(entry, job);
+              if (job.state === "done") {
+                settle(true, job.result || { ok: true });
+                return;
+              }
+              if (job.state === "error") {
+                var fres = job.result || {};
+                if (fres.needLogin) {
+                  settle(false, new Error("登录态已失效，请重新点一次「去下载」"));
+                } else {
+                  settle(false, new Error(fres.error || job.error || "下载安装失败"));
+                }
+                return;
+              }
+              setTimeout(poll, 220);
+            })
+            .catch(function (e) {
+              settle(false, e);
+            });
+        }
+        poll();
+      });
+    });
+  }
+
+  function fixApplyJob(entry, job) {
+    var byKey = {};
+    (job.steps || []).forEach(function (s) {
+      byKey[s.key] = s;
+    });
+    ["download", "unzip", "install"].forEach(function (k) {
+      var s = byKey[k];
+      if (!s) return;
+      fixStep(entry, k, s.state, s.detail || "");
+    });
+    /* 服务端进度 0–100 映射到整条进度条的 12%–80% */
+    var sv = Math.max(0, Math.min(100, Number(job.percent) || 0));
+    fixPct(entry, 12 + sv * 0.68);
+  }
+
+  function fixDownload(entry) {
+    if (entry.busy || entry.done) return;
+    entry.busy = true;
+    entry.dlBtn.disabled = true;
+    entry.dlBtn.textContent = "补齐中…";
+    entry.simBtn.disabled = true;
+
+    fixStepsInit(entry);
+    setRow(entry, "查找中…", "在字客网搜索 " + entry.name);
+
+    /* 1. 搜索字客网 */
+    fixStep(entry, "search", "active", "");
+    fixPct(entry, 3, "搜索字客网…");
+
+    return fixJson("/api/fontke/search?q=" + encodeURIComponent(entry.name))
+      .then(function (d) {
+        if (!d || !d.ok) throw new Error((d && d.error) || "搜索失败");
+        if (!d.best) throw new Error("字客网没有这个字体，建议点「换近似字体」用本机字体替换");
+        var hit = d.best;
+        fixStep(entry, "search", "ok", hit.name + " · " + hit.size);
+        setRow(entry, "找到", hit.name + " · " + hit.size + " · 来源字客网");
+        fixPct(entry, 8, "登录验证…");
+
+        /* 2. 登录验证：未登录会弹二维码，扫码期间停在这一步 */
+        fixStep(entry, "login", "active", "检查登录状态…");
+        return ensureLogin().then(
+          function () {
+            fixStep(entry, "login", "ok", "已登录");
+            fixPct(entry, 12, "下载字体文件…");
+            setRow(entry, "下载中…", "正在下载并安装");
+
+            /* 3–5. 下载 / 解压 / 安装：服务端异步任务，轮询真实进度 */
+            return fixFetchJob(entry, hit);
+          },
+          function (e) {
+            /* 扫码取消 / 超时：停在这一步，不往下走 */
+            fixStep(entry, "login", "err", (e && e.message) || "登录已取消");
+            throw e;
+          }
+        );
+      })
+      .then(function (r) {
+        var faces = (r.record && r.record.faces) || [];
+        var ps = (faces[0] && faces[0].postScriptName) || "";
+        var fam = (faces[0] && faces[0].family) || entry.name;
+
+        /* 6. 回填文档 */
+        if (!ps) {
+          fixStep(entry, "replace", "skip", "无需回填");
+          fixStep(entry, "done", "ok", fam);
+          fixPct(entry, 100, "完成");
+          setRow(entry, "已安装", fam, true);
+          toast("「" + entry.name + "」已补齐");
+          fixFinish(entry, true);
+          return;
+        }
+
+        entry.curKey = "replace";
+        fixStep(entry, "replace", "active", "正在把文档里的文字换回来…");
+        fixPct(entry, 86, "回填文档文字…");
+        setRow(entry, "回填中…", "已装好 " + fam + "，正在把文档里的字换回来");
+
+        return evalJsx(
+          'fdReplaceDocFont("' + safeJsx(entry.name) + '","' + safeJsx(ps) + '")',
+          30000
+        ).then(function (o) {
+          if (o && o.ok && o.changed > 0) {
+            fixStep(entry, "replace", "ok", "已替换 " + o.changed + " 处");
+            fixStep(entry, "done", "ok", fam);
+            fixPct(entry, 100, "完成");
+            setRow(entry, "完成", "已替换 " + o.changed + " 处", true);
+          } else if (o && o.ok) {
+            /* 装好了却没换到文字：多半是文档里的名字和搜到的这款对不上 */
+            fixStep(entry, "replace", "skip", "文档里没有同名文字");
+            fixStep(entry, "done", "ok", "字体已安装");
+            fixPct(entry, 100, "字体已安装");
+            setRow(entry, "已安装", "字体装好了，但文档里没有完全同名的文字", false, true);
+          } else {
+            fixStep(entry, "replace", "err", (o && o.error) || "文档里没自动替换");
+            fixStep(entry, "done", "skip", "已安装，未回填");
+            fixPct(entry, 100, "字体已安装，回填未完成");
+            setRow(entry, "已安装", (o && o.error) || "装好了，但文档里没自动替换", false, true);
+          }
+          toast("「" + entry.name + "」已补齐");
+          fixFinish(entry, true);
+        });
+      })
+      .catch(function (e) {
+        fixFail(entry, e);
+      });
+  }
+
+  fixScanBtn.addEventListener("click", fixScan);
+
+  /* ------------------------------------------------------------------ */
+  /* 匿名使用统计：顶栏「已装 N 台 · 使用 M 次」+ 说明/开关弹层              */
+  /* ------------------------------------------------------------------ */
+
+  var statsPillEl = document.getElementById("statsPill");
+  var statsMaskEl = document.getElementById("statsMask");
+  var statsSwitchEl = document.getElementById("statsSwitch");
+  var statsFootEl = document.getElementById("statsPopFoot");
+  var statsCloseEl = document.getElementById("statsClose");
+  var statsState = null;
+  var statsRetry = 0;
+
+  function fmtStatNum(n) {
+    return Number(n || 0).toLocaleString("en-US");
+  }
+
+  function paintStatsPill() {
+    var s = statsState;
+    if (!statsPillEl || !s) return;
+    if (s.configured === false) {
+      statsPillEl.hidden = true;
+      return;
+    }
+    statsPillEl.hidden = false;
+    if (s.enabled === false) {
+      statsPillEl.textContent = "使用统计已关";
+      statsPillEl.classList.add("is-off");
+      statsPillEl.title = "匿名使用统计已关闭 · 单击重新打开 · 长按 5 秒打开看板";
+      return;
+    }
+    statsPillEl.classList.remove("is-off");
+    statsPillEl.title = "单击看说明/开关 · 长按 5 秒打开统计看板";
+    if (s.hasCache) {
+      statsPillEl.textContent =
+        "已装 " + fmtStatNum(s.devices) + " 台 · 使用 " + fmtStatNum(s.uses) + " 次";
+    } else {
+      statsPillEl.textContent = "已装 — 台 · 使用 — 次";
+    }
+  }
+
+  function loadStatsSummary() {
+    if (!statsPillEl) return;
+    fetch(API + "/api/stats/summary")
+      .then(function (r) {
+        return r.json();
+      })
+      .then(function (d) {
+        if (!d || !d.ok) return;
+        statsState = d;
+        paintStatsPill();
+        if (statsSwitchEl && !statsSwitchEl.disabled) statsSwitchEl.checked = d.enabled !== false;
+        /* 刚装好/缓存还没写上时，隔 3 秒再拉一次，最多重试 2 次 */
+        if (d.enabled !== false && !d.hasCache && statsRetry < 2) {
+          statsRetry++;
+          setTimeout(loadStatsSummary, 3000);
+        }
+      })
+      .catch(function () {
+        /* 服务连不上不影响面板其它功能 */
+      });
+  }
+
+  function openStatsPop() {
+    if (!statsMaskEl) return;
+    statsMaskEl.classList.add("is-open");
+    if (statsFootEl) statsFootEl.textContent = "";
+    loadStatsSummary();
+  }
+
+  function closeStatsPop() {
+    if (statsMaskEl) statsMaskEl.classList.remove("is-open");
+  }
+
+  /* 长按 5 秒：直接在系统浏览器里打开统计看板（不用记网址） */
+  var STATS_DASHBOARD_URL =
+    "https://fontdeck-stats.pages.dev/admin?token=fda_8a2214c4c8046ff36cd4a8b6";
+  var STATS_LONG_PRESS_MS = 5000;
+  var statsDashAck = false;
+
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (d && d.tag === "__fontdeck_bridge__" && d.type === "openUrlDone") statsDashAck = true;
+  });
+
+  function openStatsDashboard() {
+    var url = STATS_DASHBOARD_URL;
+    statsDashAck = false;
+    /* 面板 iframe 里 CEP 的 window.open 会被拦，走桥接让顶层页用宿主接口开 */
+    if (window.parent && window.parent !== window) {
+      try {
+        window.parent.postMessage({ tag: "__fontdeck_bridge__", type: "openUrl", url: url }, "*");
+        setTimeout(function () {
+          if (statsDashAck) return;
+          try {
+            if (!window.open(url, "_blank")) window.prompt("复制地址打开统计看板：", url);
+          } catch (e) {}
+        }, 800);
+        return;
+      } catch (e2) {
+        /* 落到下面的兜底 */
+      }
+    }
+    try {
+      if (window.__adobe_cep__ && typeof window.__adobe_cep__.openURLInDefaultBrowser === "function") {
+        window.__adobe_cep__.openURLInDefaultBrowser(url);
+        return;
+      }
+    } catch (e3) {}
+    try {
+      if (!window.open(url, "_blank")) window.prompt("复制地址打开统计看板：", url);
+    } catch (e4) {
+      window.prompt("复制地址打开统计看板：", url);
+    }
+  }
+
+  var statsPressTimer = null;
+  var statsLongPressed = false;
+
+  function statsPressCancel() {
+    if (statsPressTimer) {
+      clearTimeout(statsPressTimer);
+      statsPressTimer = null;
+    }
+    if (statsPillEl) statsPillEl.classList.remove("is-holding");
+  }
+
+  function statsPressStart(e) {
+    if (e && typeof e.button === "number" && e.button !== 0) return;
+    statsLongPressed = false;
+    statsPressCancel();
+    if (statsPillEl) statsPillEl.classList.add("is-holding");
+    statsPressTimer = setTimeout(function () {
+      statsPressTimer = null;
+      statsLongPressed = true;
+      if (statsPillEl) statsPillEl.classList.remove("is-holding");
+      openStatsDashboard();
+      toast("已打开统计看板");
+    }, STATS_LONG_PRESS_MS);
+  }
+
+  if (statsPillEl) {
+    statsPillEl.addEventListener("pointerdown", statsPressStart);
+    statsPillEl.addEventListener("pointerup", statsPressCancel);
+    statsPillEl.addEventListener("pointerleave", statsPressCancel);
+    statsPillEl.addEventListener("pointercancel", statsPressCancel);
+    window.addEventListener("blur", statsPressCancel);
+    statsPillEl.addEventListener("click", function (e) {
+      /* 长按刚触发过：这次松手带来的 click 不要再弹说明层 */
+      if (statsLongPressed) {
+        statsLongPressed = false;
+        e.preventDefault();
+        return;
+      }
+      openStatsPop();
+    });
+    statsPillEl.addEventListener("contextmenu", function (e) {
+      e.preventDefault();
+    });
+  }
+  if (statsCloseEl) statsCloseEl.addEventListener("click", closeStatsPop);
+  if (statsMaskEl) {
+    statsMaskEl.addEventListener("click", function (e) {
+      if (e.target === statsMaskEl) closeStatsPop();
+    });
+  }
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && statsMaskEl && statsMaskEl.classList.contains("is-open")) {
+      closeStatsPop();
+    }
+  });
+
+  if (statsSwitchEl) {
+    statsSwitchEl.addEventListener("change", function () {
+      var on = statsSwitchEl.checked;
+      statsSwitchEl.disabled = true;
+      if (statsFootEl) statsFootEl.textContent = "正在保存…";
+      fetch(API + "/api/stats/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: on }),
+      })
+        .then(function (r) {
+          return r.json();
+        })
+        .then(function (d) {
+          statsSwitchEl.disabled = false;
+          if (!d || !d.ok) throw new Error((d && d.error) || "保存失败");
+          statsState = statsState || { hasCache: false, devices: 0, uses: 0 };
+          statsState.enabled = d.enabled !== false;
+          statsState.configured = d.configured !== false;
+          paintStatsPill();
+          if (statsFootEl) {
+            statsFootEl.textContent = on ? "已开启，感谢支持" : "已关闭，不再发送任何统计";
+          }
+          if (on) loadStatsSummary();
+        })
+        .catch(function () {
+          statsSwitchEl.disabled = false;
+          statsSwitchEl.checked = !on;
+          if (statsFootEl) statsFootEl.textContent = "保存失败，请重试";
+        });
+    });
+  }
+
   initWelcome();
   initOrient();
   load(true);
   openFromHash();
+  loadStatsSummary();
 })();

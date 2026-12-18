@@ -1,0 +1,14 @@
+{
+  "name": "fontdeck-stats",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8787",
+    "deploy": "wrangler deploy",
+    "db:init:local": "wrangler d1 execute fontdeck_stats --local --file=./schema.sql",
+    "db:init:remote": "wrangler d1 execute fontdeck_stats --remote --file=./schema.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.0"
+  }
+}

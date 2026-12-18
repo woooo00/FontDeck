@@ -155,6 +155,19 @@ exit 0
 export const ELEVATED_SCRIPT_TEXT = ELEVATED_SCRIPT;
 
 /**
+ * PowerShell 的绝对路径。
+ *
+ * 不能直接 spawn('powershell.exe')：服务进程的 PATH 里不一定有 System32
+ * （不是由开机启动器拉起时就是这样），那样 spawn 直接 ENOENT，
+ * 用户看到的是一句没头没脑的「卸载失败」。
+ */
+function powershellPath(): string {
+  const root = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+  const abs = path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return fs.existsSync(abs) ? abs : "powershell.exe";
+}
+
+/**
  * 起一个提权 PowerShell 干活，等它结束。
  *
  * UAC 被拒时 Start-Process 抛错、退出码非 0，这里翻译成 cancelled，
@@ -177,8 +190,9 @@ export async function runElevatedUninstall(opts: {
 
   const timeoutMs = opts.timeoutMs ?? 180000;
 
+  const ps = powershellPath();
   const launcher =
-    "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -PassThru -Wait " +
+    "$p = Start-Process -FilePath '" + ps.replace(/'/g, "''") + "' -Verb RunAs -PassThru -Wait " +
     "-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','" +
     scriptPath.replace(/'/g, "''") +
     "'); exit $p.ExitCode";
@@ -205,7 +219,7 @@ export async function runElevatedUninstall(opts: {
     };
 
     const child = spawn(
-      "powershell.exe",
+      ps,
       ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", launcher],
       { env, windowsHide: true }
     );

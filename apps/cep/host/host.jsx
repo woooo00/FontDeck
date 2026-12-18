@@ -237,18 +237,449 @@ function fdApplyToGroup(group, font) {
     return { changed: changed, failed: failed, firstError: firstError };
 }
 
-/** 列出当前文档用到的字体 */
+/**
+ * 统计容器：{ order: [名字...], map: {名字: 出现次数} }
+ * 只读 .name（历史经验：读 .family/.status 这类 getter 会让 AI 直接崩）。
+ */
+function fdAccAdd(acc, name) {
+    if (!name) return;
+    if (acc.map[name] === undefined) {
+        acc.map[name] = 1;
+        acc.order.push(name);
+    } else {
+        acc.map[name] += 1;
+    }
+}
+
+/**
+ * 扫一个文本框。
+ *
+ * 短文本（≤4000 字符）逐字符读字体 —— 中文段落没有空格，整段就是 AI 眼里的
+ * 一个 word，只读「首字 + 每个词」会把段落里混排的字体全漏掉，这正是
+ * 面板列出的缺失字体跟 AI 自己的「缺少字体」对话框对不上的主因。
+ * 逐字符读是 O(字符数) 的原生调用，所以给了全局预算（acc.charBudget）：
+ * 超预算就退回「首字 + 每个词」，避免几千个文本框的稿子把 AI 卡死。
+ */
+/**
+ * 读一段文字用的字体名。
+ *
+ * 缺失字体上 `characterAttributes.textFont` / `.name` 都可能抛异常，
+ * 以前只在逐字符循环里 catch 一下就算了 —— 结果是「整段文字一个名字都收不到」，
+ * 面板于是比 AI 少列一条，用户看到的就是「AI 说缺字体，面板说都装好了」。
+ *
+ * 这里逐级退，并把「确实读不出来」如实往上抛（返回空串），
+ * 让上层能统计「有几段文字读不出字体名」，而不是静默当它不存在。
+ */
+function fdRangeFontName(r) {
+    try {
+        var f = r.characterAttributes.textFont;
+        if (f) {
+            try {
+                var nm = String(f.name || "");
+                if (nm) return nm;
+            } catch (e1) {}
+        }
+    } catch (e0) {}
+    try {
+        var f2 = r.textRange.characterAttributes.textFont;
+        if (f2) {
+            var nm2 = String(f2.name || "");
+            if (nm2) return nm2;
+        }
+    } catch (e2) {}
+    return "";
+}
+
+function fdScanTextFrame(tf, acc) {
+    try {
+        var tr = tf.textRange;
+        var txt = "";
+        try {
+            txt = String(tr.contents || "");
+        } catch (e0) {
+            txt = "";
+        }
+        acc.frames = (acc.frames || 0) + 1;
+        var got = 0;
+        if (txt.length > 0 && txt.length <= 4000 && acc.spent + txt.length <= 40000) {
+            acc.spent += txt.length;
+            var chars = tr.characters;
+            for (var i = 0; i < chars.length; i++) {
+                var nm = fdRangeFontName(chars[i]);
+                if (nm) {
+                    fdAccAdd(acc, nm);
+                    got++;
+                }
+            }
+            if (!got && txt.length > 0) fdAccUnread(acc, txt);
+            return;
+        }
+        var first = fdRangeFontName(tr);
+        if (first) {
+            fdAccAdd(acc, first);
+            got++;
+        }
+        var words = tr.words;
+        for (var w = 0; w < words.length; w++) {
+            var fw = fdRangeFontName(words[w]);
+            if (fw) {
+                fdAccAdd(acc, fw);
+                got++;
+            }
+        }
+        if (!got && txt.length > 0) fdAccUnread(acc, txt);
+    } catch (e) {}
+}
+
+/** 记一段「有字但读不出字体名」的文字，诊断用（最多留 5 个片段） */
+function fdAccUnread(acc, txt) {
+    acc.unread = (acc.unread || 0) + 1;
+    if (!acc.unreadSamples) acc.unreadSamples = [];
+    if (acc.unreadSamples.length < 5) {
+        acc.unreadSamples.push(String(txt).slice(0, 24));
+    }
+}
+
+/** 递归扫一个编组容器（符号的 artwork 也是 GroupItem） */
+function fdScanGroupText(group, acc, depth) {
+    if (!group || depth > 12) return;
+    try {
+        var tfs = group.textFrames;
+        for (var i = 0; i < tfs.length; i++) fdScanTextFrame(tfs[i], acc);
+    } catch (e0) {}
+    try {
+        var gs = group.groupItems;
+        for (var j = 0; j < gs.length; j++) fdScanGroupText(gs[j], acc, depth + 1);
+    } catch (e1) {}
+}
+
+/**
+ * 列出当前文档实际用到的字体名（名字 + 出现次数）。
+ *
+ * 2026-12-09 重写，补掉三个漏点：
+ *   1) 用 app.activeDocument 而不是 documents[0] —— 开多个文档时以前扫的是
+ *      另一个文档，面板和 AI 各说各话
+ *   2) 符号（Symbols）里的文字不在 doc.textFrames 里，递归扫 artwork
+ *   3) 段落样式 / 字符样式里挂的字体 AI 也会算作「使用中」，一并收进来
+ */
 function fdDocFonts() {
     try {
         if (app.documents.length === 0) {
             return '{"ok":false,"error":"没有打开文档"}';
         }
-        var dt = app.documents[0].textFonts;
-        var names = [];
-        for (var i = 0; i < dt.length; i++) {
-            names.push(dt[i].name);
+        var doc = app.activeDocument;
+        var acc = { order: [], map: {}, spent: 0 };
+        var i;
+
+        var frames = doc.textFrames;
+        for (i = 0; i < frames.length; i++) fdScanTextFrame(frames[i], acc);
+
+        try {
+            var syms = doc.symbols;
+            for (i = 0; i < syms.length; i++) {
+                try {
+                    fdScanGroupText(syms[i].artwork, acc, 0);
+                } catch (es) {}
+            }
+        } catch (e2) {}
+
+        /*
+         * 样式里挂的字体也算「用到」，但内置的「[正常字符样式]」「[Normal Paragraph Style]」
+         * 不算：它们跟着 AI 的默认字体走（中文版默认就是 Adobe 宋体 Std），
+         * 任何一份稿子都会带着它，于是面板每次都虚报「缺 1 个 AdobeSongStd-Light」，
+         * 而 AI 那边根本不提示 —— 这就是「面板和 AI 对不上」的一大来源。
+         * AI 自己打方括号标记内置项，跳过它们就干净了。
+         */
+        try {
+            var pstyles = doc.paragraphStyles;
+            for (i = 0; i < pstyles.length; i++) {
+                try {
+                    if (fdIsBuiltinStyle(pstyles[i].name)) continue;
+                    var pf = pstyles[i].characterAttributes.textFont;
+                    if (pf && pf.name) fdAccAdd(acc, pf.name);
+                } catch (e3) {}
+            }
+        } catch (e4) {}
+
+        try {
+            var cstyles = doc.characterStyles;
+            for (i = 0; i < cstyles.length; i++) {
+                try {
+                    if (fdIsBuiltinStyle(cstyles[i].name)) continue;
+                    var cf = cstyles[i].characterAttributes.textFont;
+                    if (cf && cf.name) fdAccAdd(acc, cf.name);
+                } catch (e5) {}
+            }
+        } catch (e6) {}
+
+        var uses = [];
+        for (i = 0; i < acc.order.length; i++) {
+            uses.push(
+                '{"name":"' + fdJsonEscape(acc.order[i]) +
+                '","count":' + acc.map[acc.order[i]] + "}"
+            );
         }
-        return '{"ok":true,"count":' + names.length + ',"names":' + fdArr(names) + '}';
+        var docName = "";
+        var docPath = "";
+        try {
+            docName = String(doc.name || "");
+        } catch (e7) {}
+        try {
+            /* 服务端拿这个路径去读文档 XMP 里声明的字体清单（AI 自己的缺失字体口径） */
+            docPath = String(doc.fullName.fsName || "");
+        } catch (e8) {}
+        return (
+            '{"ok":true,"doc":"' + fdJsonEscape(docName) +
+            '","path":"' + fdJsonEscape(docPath) +
+            '","count":' + acc.order.length +
+            ',"names":' + fdArr(acc.order) +
+            ',"frames":' + (acc.frames || 0) +
+            ',"unread":' + (acc.unread || 0) +
+            ',"unreadSamples":' + fdArr(acc.unreadSamples || []) +
+            ',"uses":[' + uses.join(",") + "]}"
+        );
+    } catch (e) {
+        return '{"ok":false,"error":"' + fdJsonEscape(e.message) + '"}';
+    }
+}
+
+/** 内置样式（AI 用方括号命名：[正常字符样式] / [Normal Character Style]） */
+function fdIsBuiltinStyle(name) {
+    try {
+        var n = String(name || "");
+        return n.charAt(0) === "[" || n.charAt(0) === "［";
+    } catch (e) {
+        return false;
+    }
+}
+
+/**
+ * 列出 Illustrator 自己认得的字体名（app.textFonts 的 name）。
+ *
+ * 这是「AI 视角的本机字体清单」，和面板自己扫文件系统得到的清单是两回事：
+ *   - AI 装了但文件索引没覆盖到（Adobe Fonts / 别的目录）；
+ *   - 文件在、但 AI 这次没加载（装了字体没重启 AI 的典型症状，字符面板会打 *）；
+ *   - 文档引用了、AI 只留了个占位名字（缺失字体也在里面）。
+ * 把这份清单交给服务端，判定基准就从「我扫到没有」变成「AI 认不认」，
+ * 面板和字符面板才不会各说各话。
+ *
+ * 只读 .name：TextFont.family 对缺失字体占位对象会直接崩 AI。
+ */
+function fdFontRegistry() {
+    try {
+        var fonts = app.textFonts;
+        var names = [];
+        for (var i = 0; i < fonts.length; i++) {
+            try {
+                var n = String(fonts[i].name || "");
+                if (n) names.push(n);
+            } catch (e0) {}
+        }
+        return '{"ok":true,"count":' + names.length + ',"names":' + fdArr(names) + "}";
+    } catch (e) {
+        return '{"ok":false,"error":"' + fdJsonEscape(e.message) + '"}';
+    }
+}
+
+/** 按 PostScript 名或家族名找 TextFont，找不到返回 null */
+function fdFindFont(name) {
+    try {
+        var f = app.textFonts.getByName(name);
+        if (f) return f;
+    } catch (e0) {}
+    var fonts = app.textFonts;
+    for (var i = 0; i < fonts.length; i++) {
+        if (fonts[i].name === name) return fonts[i];
+    }
+    return null;
+}
+
+/**
+ * 名字是否算「同一个字体」。
+ *
+ * 两级判定：
+ *   1) 归一化后完全相等（忽略大小写、空格、连字符）
+ *   2) 家族 + 字重 相同
+ *
+ * 第 2 级必须有：文档里常写成 NotoSans-Regular，本机这款的 PostScript 名却是
+ * NotoSans —— 家族和字重都对，只差一个后缀，AI 认名字认不出，用户点了替换
+ * 却「替换 0 处」，弹窗永远消不掉。反过来 Bold 文本不会被换成 Regular：
+ * 字重不同就走不到第 2 级。
+ */
+function fdHas(arr, x) {
+    for (var i = 0; i < arr.length; i++) {
+        if (arr[i] === x) return true;
+    }
+    return false;
+}
+
+var FD_STYLE_WORDS = [
+    "extralight", "ultralight", "semilight", "extrabold", "ultrabold",
+    "extrablack", "ultrablack", "semibold", "demibold",
+    "regular", "normal", "medium", "light", "bold", "black", "heavy",
+    "thin", "book", "roman", "plain", "italic", "oblique"
+];
+
+function fdCanonStyle(w) {
+    if (w === "ultralight") return "extralight";
+    if (w === "semilight") return "light";
+    if (w === "demibold") return "semibold";
+    if (w === "ultrabold") return "extrabold";
+    if (w === "extrablack" || w === "ultrablack") return "black";
+    if (w === "normal" || w === "book" || w === "roman" || w === "plain") return "regular";
+    if (w === "oblique") return "italic";
+    return w;
+}
+
+/** 拆「家族 + 字重」：只从末尾剥字重词，剥完还剩东西才留 */
+function fdSplitName(n) {
+    var s = String(n || "").toLowerCase().replace(/[\s_\-.]+/g, "");
+    var styles = [];
+    var g, i, hit, w;
+    for (g = 0; g < 4; g++) {
+        hit = "";
+        for (i = 0; i < FD_STYLE_WORDS.length; i++) {
+            w = FD_STYLE_WORDS[i];
+            if (s.length >= w.length && s.slice(s.length - w.length) === w) {
+                hit = w;
+                break;
+            }
+        }
+        if (!hit) break;
+        var cs = fdCanonStyle(hit);
+        if (!fdHas(styles, cs)) styles.push(cs);
+        s = s.slice(0, s.length - hit.length);
+    }
+    s = s.replace(/[0-9]+$/, "");
+    return { family: s, styles: styles };
+}
+
+/** 字重集合的键：regular 与「没写字重」等价，其余排序后比 */
+function fdStyleKey(styles) {
+    var out = [];
+    for (var i = 0; i < styles.length; i++) {
+        if (styles[i] === "regular") continue;
+        if (!fdHas(out, styles[i])) out.push(styles[i]);
+    }
+    out.sort();
+    return out.join(",");
+}
+
+function fdNameSame(a, b) {
+    var na = String(a || "").toLowerCase().replace(/[\s_\-.]+/g, "");
+    var nb = String(b || "").toLowerCase().replace(/[\s_\-.]+/g, "");
+    if (!na) return false;
+    if (na === nb) return true;
+    var pa = fdSplitName(a);
+    var pb = fdSplitName(b);
+    if (!pa.family || pa.family !== pb.family) return false;
+    return fdStyleKey(pa.styles) === fdStyleKey(pb.styles);
+}
+
+/** 在单个文本框里把 oldName 的字换成 newFont，返回替换处数 */
+function fdReplaceInFrame(tf, oldName, newFont) {
+    var changed = 0;
+    var tr = tf.textRange;
+    var txt = "";
+    try {
+        txt = String(tr.contents || "");
+    } catch (e0) {
+        txt = "";
+    }
+    if (txt.length > 0 && txt.length <= 4000) {
+        /* 逐字符：中文段落整段就是一个 word，按词替换会把混排里别的字体一起改掉 */
+        var chars = tr.characters;
+        for (var i = 0; i < chars.length; i++) {
+            try {
+                var fc = chars[i].characterAttributes.textFont;
+                if (fc && fdNameSame(fc.name, oldName)) {
+                    chars[i].characterAttributes.textFont = newFont;
+                    changed++;
+                }
+            } catch (e1) {}
+        }
+        return changed;
+    }
+    var words = tr.words;
+    if (words.length === 0) {
+        var cur0 = tr.characterAttributes.textFont;
+        if (cur0 && fdNameSame(cur0.name, oldName)) {
+            tr.characterAttributes.textFont = newFont;
+            changed++;
+        }
+        return changed;
+    }
+    for (var w = 0; w < words.length; w++) {
+        try {
+            var cur = words[w].characterAttributes.textFont;
+            if (cur && fdNameSame(cur.name, oldName)) {
+                words[w].characterAttributes.textFont = newFont;
+                changed++;
+            }
+        } catch (e3) {}
+    }
+    return changed;
+}
+
+function fdReplaceInGroup(group, oldName, newFont) {
+    var changed = 0;
+    try {
+        var tfs = group.textFrames;
+        for (var i = 0; i < tfs.length; i++) {
+            try {
+                changed += fdReplaceInFrame(tfs[i], oldName, newFont);
+            } catch (e1) {}
+        }
+    } catch (e2) {}
+    try {
+        var gs = group.groupItems;
+        for (var j = 0; j < gs.length; j++) {
+            try {
+                changed += fdReplaceInGroup(gs[j], oldName, newFont);
+            } catch (e3) {}
+        }
+    } catch (e4) {}
+    return changed;
+}
+
+/**
+ * 把文档里用「旧字体」的文字换回「新字体」。
+ * oldName 是文档里缺失字体的名字，newName 是新字体 PostScript 名（家族名兜底）。
+ *
+ * 2026-12-09：改用 activeDocument（多文档时不再改错文档）、按字符精确替换、
+ * 并覆盖符号里的文字 —— 以前 py 面板报「完成 0 处」却看不出哪里没换，就是这三条。
+ */
+function fdReplaceDocFont(oldName, newName) {
+    try {
+        if (app.documents.length === 0) {
+            return '{"ok":false,"error":"没有打开文档"}';
+        }
+        var newFont = fdFindFont(newName);
+        if (!newFont) {
+            return '{"ok":false,"error":"AI 里找不到这个字体：' + fdJsonEscape(newName) + '"}';
+        }
+        var doc = app.activeDocument;
+        var changed = 0;
+        var i;
+
+        var frames = doc.textFrames;
+        for (i = 0; i < frames.length; i++) {
+            try {
+                changed += fdReplaceInFrame(frames[i], oldName, newFont);
+            } catch (e1) {}
+        }
+
+        /* 符号里也有文字，不换的话面板说「修好了」但画面上还是缺字体 */
+        try {
+            var syms = doc.symbols;
+            for (i = 0; i < syms.length; i++) {
+                try {
+                    changed += fdReplaceInGroup(syms[i].artwork, oldName, newFont);
+                } catch (e2) {}
+            }
+        } catch (e3) {}
+
+        return '{"ok":true,"changed":' + changed + '}';
     } catch (e) {
         return '{"ok":false,"error":"' + fdJsonEscape(e.message) + '"}';
     }
@@ -402,6 +833,9 @@ function fdApplyTrace(msg) {
     try {
         var f = new File(FD_RECOVER_DIR + "/apply-trace.log");
         f.open("a");
+        /* 日志里有中文步骤名。不显式写 UTF-8 的话按系统 ANSI 落盘，
+           用别的工具打开全是乱码，「卡在哪一步」这条信息就等于没有。 */
+        try { f.encoding = "UTF-8"; } catch (eEnc) {}
         f.writeln(String(new Date().getTime()) + " " + msg);
         f.close();
     } catch (e) {}
@@ -825,6 +1259,56 @@ function fdRecoverGeometry(scale) {
 }
 
 /**
+ * 设字号，多条例路兜底。返回实际生效的字号（都没成则 0）。
+ *
+ * 为什么需要：诊断 FD-20261214-174916 里「欧规(铭牌)」这六个字，
+ * 写完文字再设字号时 Illustrator 连抛 10 次 PARM（每行重试两次全失败），
+ * 而同一台机器上「先设字号、后写文字」的路径一次都没报过错。
+ * 原生报错不给任何细节，与其猜原因，不如把几条例路都试一遍，
+ * 并记下是哪条过的 —— 下次出问题日志能直接定位。
+ */
+var _fdLastSizePath = "";
+function fdSetSize(tf, size) {
+    _fdLastSizePath = "";
+    var i, cs, n;
+    /* 1) 整个文字范围一次设：最常见也最快 */
+    try {
+        tf.textRange.characterAttributes.size = size;
+        _fdLastSizePath = "range";
+        return size;
+    } catch (e1) {}
+    /* 2) 刷一帧再试：AI 的属性偶发滞后一帧 */
+    try { app.redraw(); } catch (eRd) {}
+    try {
+        tf.textRange.characterAttributes.size = size;
+        _fdLastSizePath = "range2";
+        return size;
+    } catch (e2) {}
+    /* 3) TextRange 自身的 size */
+    try {
+        tf.textRange.size = size;
+        _fdLastSizePath = "textRange";
+        return size;
+    } catch (e3) {}
+    /* 4) 逐字设：整体设被拒时，逐字设通常还能过 */
+    try {
+        cs = tf.textRange.characters;
+        n = cs.length;
+        if (n > 0) {
+            for (i = 0; i < n; i++) {
+                try { cs[i].characterAttributes.size = size; } catch (eC) {}
+            }
+            /* 用第一个字读出实际值确认，没设上就不算成功 */
+            if (Math.abs(Number(cs[0].characterAttributes.size) - size) < 0.01) {
+                _fdLastSizePath = "perChar" + n;
+                return size;
+            }
+        }
+    } catch (e4) {}
+    return 0;
+}
+
+/**
  * 按识别结果建可编辑文字。
  *
  * items 是 JSON 数组字符串，每项：
@@ -874,12 +1358,29 @@ function fdRecoverApply(json) {
         var doc = app.activeDocument;
         var layer = doc.layers.add();
         layer.name = "FontDeck · 可编辑文本";
+        /*
+         * 名字先存成字符串：全部行失败时会把空图层删掉，
+         * 之后再读 layer.name 会抛「对象无效」，把真正的错误原因盖掉
+         * （诊断 FD-20261214-174916 面板只显示「对象无效」就是这个原因）。
+         */
+        var layerName = String(layer.name);
         fdApplyTrace("layer added");
 
         var created = 0;
         var errors = [];
         var appliedFont = "";
         var lastCalib = null;
+
+        /*
+         * 进循环前先退出「选中 / 文字编辑」状态。
+         * 文字工具还停在某个文本框里改字时，新建文本框再设字号会偶发
+         * 原生 PARM（诊断 FD-20261211-154743：两行都只报 PARM、创建 0 个框），
+         * 紧接着再点一次又正常 —— 典型的临时状态问题。先清干净降低概率，
+         * 真遇到也会在下面的重试里再兜一次。
+         */
+        try {
+            app.activeDocument.selection = null;
+        } catch (eSel) {}
 
         /* ---------- 1. 按行分组 ---------- */
         var hs = [];
@@ -999,9 +1500,24 @@ function fdRecoverApply(json) {
                 continue;
             }
 
-            try {
+            /*
+             * 每行最多建两次。
+             * 原生建框、写文字、设字号这几步会偶发 PARM（原生报错信息里
+             * 只有一个错误码，看不出是哪一步、也不知道为什么），隔一拍
+             * 重来一次基本就过 —— 诊断日志里那次就是再点一遍就好了。
+             * step 记到哪一步，失败时能让用户和日志直接看到卡在哪。
+             */
+            var rowDone = false;
+            for (var attempt = 0; attempt < 2 && !rowDone; attempt++) {
+                if (attempt > 0) {
+                    fdApplyTrace("row " + r + " retry");
+                    try { app.redraw(); } catch (eRd2) {}
+                }
+                var step = "建框";
+                try {
                 var tf = layer.textFrames.add();
                 fdApplyTrace("r" + r + " add");
+                step = "转点文本";
                 tf.kind = TextType.POINTTEXT;
                 fdApplyTrace("r" + r + " kind");
                 /*
@@ -1024,20 +1540,28 @@ function fdRecoverApply(json) {
                         try { tf.remove(); } catch (eRm) {}
                         errors.push("第" + (r + 1) + "列：本机 Illustrator 不支持竖排文本框");
                         fdApplyTrace("r" + r + " orientation FAILED");
+                        rowDone = true;
                         continue;
                     }
                     fdApplyTrace("r" + r + " orientation=VERTICAL");
                 }
-                tf.contents = text;
-                fdApplyTrace("r" + r + " contents " + text.length + "ch");
-
-                var attr = tf.textRange.characterAttributes;
-                attr.size = 12;
-                fdApplyTrace("r" + r + " attr size=12");
-
+                /*
+                 * 顺序：先赋字体 → 再设初始字号 → 最后写文字。
+                 *
+                 * 这个顺序是诊断 FD-20261214-174916 逼出来的：「欧规(铭牌)」
+                 * 6 个纯中文字，写完文字再设字号时 AI 连抛 10 次 PARM
+                 * （每行都重试过，全失败），而同一台机器上先设字号或先赋字体
+                 * 都不报错。中文在 AI 里会先落到默认中文字体上（这台机器的
+                 * 默认中文字体恰好是缺的），属性写在一个「字体还没解析好」的
+                 * 范围上就容易报 PARM。先把字体定下来，这条路径就不存在了。
+                 * 字号只是量宽起点，最终由下面按行宽闭环重算。
+                 */
+                var fObj = null;
+                var fontSet = false;
+                step = "赋字体";
                 if (first.font) {
                     fdApplyTrace("r" + r + " font begin " + first.font);
-                    var fObj = fdResolveFont(
+                    fObj = fdResolveFont(
                         first.font,
                         first.fontAlt,
                         first.fontFull
@@ -1046,26 +1570,61 @@ function fdRecoverApply(json) {
                         "r" + r + " font resolved=" + (_fdLastFontName || "-") +
                         " score=" + _fdLastFontScore
                     );
-                    /* 中文字体在 AI 里的显示名偶尔和 PostScript 名不同，
-                       静默失败会悄悄退回默认字体，表现就是「字形/粗细全不对」 */
                     if (fObj) {
-                        attr.textFont = fObj;
-                        fdApplyTrace("r" + r + " font assigned");
-                        /*
-                         * 不读 TextFont.family（读它会让 AI 崩），只拿
-                         * getByName 返回的名字做比较：名字对不上就是 AI 在做
-                         * 缺失字体替换（实测请求 Gabriola 拿到 Candara-Italic），
-                         * 必须让用户看见，否则就是「恢复出来跟面板显示不一样」。
-                         */
-                        if (_fdLastFontName && _fdLastFontScore <= 1) {
-                            errors.push(
-                                "字体被替换:" + first.font + " → " + _fdLastFontName
-                            );
+                        try {
+                            tf.textRange.characterAttributes.textFont = fObj;
+                            fontSet = true;
+                            fdApplyTrace("r" + r + " font assigned(before text)");
+                        } catch (eF0) {
+                            fdApplyTrace("r" + r + " font assign FAIL " + eF0.message);
                         }
-                        appliedFont = _fdLastFontName || String(first.font);
                     } else {
                         errors.push("字体不可用:" + first.font);
                     }
+                }
+
+                step = "初始字号";
+                var curSize = fdSetSize(tf, 12);
+                fdApplyTrace("r" + r + " preset size=" + curSize + " via=" + _fdLastSizePath);
+
+                step = "写文字";
+                tf.contents = text;
+                fdApplyTrace(
+                    "r" + r + " contents " + text.length + "ch/" +
+                    tf.textRange.characters.length + "c"
+                );
+                /* 框里一个字都没进去，后面的字号和定位都没有意义 */
+                if (tf.textRange.characters.length === 0) {
+                    throw new Error("文字没写进文本框（AI 拒收这段内容）");
+                }
+
+                step = "取字符属性";
+                var attr = tf.textRange.characterAttributes;
+
+                /* 空范围上没设上的字体，写进文字后再试一次 */
+                if (first.font && fObj && !fontSet) {
+                    step = "赋字体";
+                    try {
+                        attr.textFont = fObj;
+                        fontSet = true;
+                        fdApplyTrace("r" + r + " font assigned(after text)");
+                    } catch (eF1) {
+                        fdApplyTrace("r" + r + " font assign2 FAIL " + eF1.message);
+                    }
+                }
+                /*
+                 * 不读 TextFont.family（读它会让 AI 崩），只拿
+                 * getByName 返回的名字做比较：名字对不上就是 AI 在做
+                 * 缺失字体替换（实测请求 Gabriola 拿到 Candara-Italic），
+                 * 必须让用户看见，否则就是「恢复出来跟面板显示不一样」。
+                 */
+                if (first.font && fontSet) {
+                    if (_fdLastFontName && _fdLastFontScore <= 1) {
+                        errors.push(
+                            "字体被替换:" + first.font + " → " + _fdLastFontName
+                        );
+                    }
+                    appliedFont = _fdLastFontName || String(first.font);
                 }
 
                 if (first.color && first.color.length === 3) {
@@ -1114,9 +1673,14 @@ function fdRecoverApply(json) {
                  * 现在让 AI 自己渲染一次，量出可见宽度，按比例把字号缩放到
                  * 目标行宽。不依赖任何字体的经验系数，宽度对了字号就对了。
                  */
-                attr.size = 12;
-                attr.tracking = 0;
-                fdApplyTrace("r" + r + " mark-12");
+                curSize = fdSetSize(tf, 12);
+                if (!(curSize > 0)) {
+                    /* 字号完全设不上：文本框留住（内容是对的），只报出来 */
+                    errors.push("第" + (r + 1) + "行字号设不上，文本框已保留但字号需手动调");
+                    try { curSize = Number(tf.textRange.characterAttributes.size) || 12; }
+                    catch (eSz0) { curSize = 12; }
+                }
+                fdApplyTrace("r" + r + " mark-12 size=" + curSize + " via=" + _fdLastSizePath);
                 var b1 = tf.visibleBounds;
                 fdApplyTrace("r" + r + " bounds1");
                 var span1 = vertical ? (b1[1] - b1[3]) : (b1[2] - b1[0]);
@@ -1135,17 +1699,21 @@ function fdRecoverApply(json) {
                      * 11.63pt 时 AI 实测字高 9.26pt → 字面率 0.796 → 0.796/0.865≈0.92。
                      */
                     var szV = charH / (inkH * 0.92);
-                    if (fdFinite(szV) && szV > 0.1 && szV < 2000) attr.size = szV;
+                    if (fdFinite(szV) && szV > 0.1 && szV < 2000) {
+                        curSize = fdSetSize(tf, szV) || curSize;
+                    }
                     fdApplyTrace(
                         "r" + r + " V-SIZE charH=" + charH + " inkH=" + inkH +
-                        " size=" + attr.size
+                        " size=" + curSize
                     );
                 } else if (span1 > 0.01 && fdFinite(targetSpan)) {
                     var sz = 12 * (targetSpan / span1);
-                    if (fdFinite(sz) && sz > 0.1 && sz < 2000) attr.size = sz;
+                    if (fdFinite(sz) && sz > 0.1 && sz < 2000) {
+                        curSize = fdSetSize(tf, sz) || curSize;
+                    }
                 }
                 fdApplyTrace("row " + r + " span1=" + span1 +
-                    " targetSpan=" + targetSpan + " size=" + attr.size +
+                    " targetSpan=" + targetSpan + " size=" + curSize +
                     " dir=" + (vertical ? "v" : "h"));
 
                 /*
@@ -1155,11 +1723,14 @@ function fdRecoverApply(json) {
                  * 得远，宽度闭环会把字号拉飞（实测 7.9pt 的稿子算出 15.99pt）。
                  * 西文墨迹高约等于字号（Arial 实测 0.92），放宽到 1.4 倍。
                  */
-                var maxSize = medH > 0 ? medH * 1.4 : attr.size * 1.3;
-                if (maxSize > 0 && attr.size > maxSize) attr.size = maxSize;
-                if (!fdFinite(attr.size) || attr.size <= 0) {
+                var maxSize = medH > 0 ? medH * 1.4 : curSize * 1.3;
+                if (maxSize > 0 && curSize > maxSize) {
+                    curSize = fdSetSize(tf, maxSize) || curSize;
+                }
+                if (!fdFinite(curSize) || curSize <= 0) {
                     errors.push("第" + (r + 1) + "行字号非法，已跳过");
                     fdApplyTrace("row " + r + " bad size -> skip");
+                    rowDone = true;
                     continue;
                 }
 
@@ -1171,8 +1742,14 @@ function fdRecoverApply(json) {
                    不是 item 数 —— 整列识别只有 1 个 item 但有 7 个字。 */
                 var gaps = (vertical ? text.length : n) - 1;
                 if (gaps > 0 && span2 > 0.01) {
-                    tr = ((targetSpan - span2) / (gaps * attr.size)) * 1000;
-                    if (fdFinite(tr) && tr > -300 && tr < 2000) attr.tracking = tr;
+                    tr = ((targetSpan - span2) / (gaps * curSize)) * 1000;
+                    if (fdFinite(tr) && tr > -300 && tr < 2000) {
+                        /* 上面几次改字号后 attr 可能已经失效，重新取一次 */
+                        try {
+                            attr = tf.textRange.characterAttributes;
+                            attr.tracking = tr;
+                        } catch (eTr) { tr = 0; }
+                    }
                     else tr = 0;
                 }
 
@@ -1228,11 +1805,11 @@ function fdRecoverApply(json) {
                          * 实测整行因此上移约 0.4em。墨迹底 = 基线 + inkBottom×字号
                          * 是同一套字体度量里的关系，反推目标基线才准。
                          */
-                        wantY = first.y - inkBottom * attr.size;   // 目标基线 y
+                        wantY = first.y - inkBottom * curSize;   // 目标基线 y
                         alignY = baseAnchorY;                       // 当前基线 y
                     } else {
                         /* anchor 读不到时的兜底：退回旧的 visibleBounds 方案 */
-                        wantY = first.y - lift * attr.size;
+                        wantY = first.y - lift * curSize;
                         alignY = b3[3];
                     }
                     dy = wantY - alignY;
@@ -1240,7 +1817,7 @@ function fdRecoverApply(json) {
                 fdApplyTrace(
                     "r" + r + " POS first.xy=(" + first.x + "," + first.y +
                     ") h=" + first.h + " lift=" + lift + " inkBottom=" + inkBottom +
-                    " size=" + (Math.round(attr.size * 100) / 100) +
+                    " size=" + (Math.round(curSize * 100) / 100) +
                     " b3=[" + Array.prototype.slice.call(b3).join(",") + "]" +
                     " anchorY=" + (Math.round(baseAnchorY * 100) / 100) +
                     " alignY=" + (Math.round(alignY * 100) / 100) +
@@ -1282,14 +1859,14 @@ function fdRecoverApply(json) {
                         " tracking=" + Math.round(tr) +
                         " chars=" + text.length +
                         " boxH/size=" +
-                        Math.round(((b4[1] - b4[3]) / (attr.size || 1)) * 100) / 100
+                        Math.round(((b4[1] - b4[3]) / (curSize || 1)) * 100) / 100
                     );
                 } else {
                     errors.push("第" + (r + 1) + "行位置非法，已跳过定位");
                 }
 
                 lastCalib = {
-                    size: Math.round(attr.size * 100) / 100,
+                    size: Math.round(curSize * 100) / 100,
                     tracking: Math.round(tr),
                     targetW: Math.round(targetSpan * 10) / 10,
                     actualW: Math.round(
@@ -1299,10 +1876,37 @@ function fdRecoverApply(json) {
                 };
 
                 created++;
+                rowDone = true;
                 fdApplyTrace("r" + r + " ok");
             } catch (e2) {
-                errors.push("第" + (r + 1) + "行:" + e2.message);
+                /*
+                 * 失败先把半成品框删掉：旧代码只记错误不清理，
+                 * 每失败一次稿子里就多一个默认字体的空壳，
+                 * 用户重试几次后满稿都是垃圾框，还以为「恢复出来是乱的」。
+                 */
+                try {
+                    if (tf) tf.remove();
+                } catch (eRm2) {}
+                /* PARM / 对象无效 是原生层的临时状态问题，光给错误码用户没法处理 */
+                var hint =
+                    String(e2.message).indexOf("1346458189") >= 0 ||
+                    String(e2.message).indexOf("对象无效") >= 0
+                        ? "（先在 Illustrator 里按 Esc 退出文字编辑、取消选中，再点一次恢复）"
+                        : "";
+                errors.push(
+                    "第" + (r + 1) + "行" + step + "失败：" + e2.message + hint
+                );
+                fdApplyTrace("r" + r + " FAIL@" + step + " " + e2.message);
             }
+            }
+        }
+
+        /*
+         * 一个框都没建成时把空图层也收掉：否则用户每点一次「恢复」，
+         * 稿子里就多一个空的「FontDeck · 可编辑文本」图层。
+         */
+        if (created === 0) {
+            try { layer.remove(); } catch (eRmLayer) {}
         }
 
         fdApplyTrace("done created=" + created + " errors=" + errors.length);
@@ -1310,7 +1914,7 @@ function fdRecoverApply(json) {
             '{"ok":true' +
             ',"created":' + created +
             ',"rows":' + rows.length +
-            ',"layer":"' + fdJsonEscape(layer.name) + '"' +
+            ',"layer":"' + fdJsonEscape(layerName) + '"' +
             ',"font":"' + fdJsonEscape(appliedFont) + '"' +
             ',"calib":' + (lastCalib
                 ? '{"size":' + lastCalib.size +

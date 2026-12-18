@@ -567,7 +567,54 @@ def line_stats(mask):
     return {"width": med, "density": density, "angle": angle, "slant": slant}
 
 
-def line_feature(gray, want_stats=True):
+def strip_top_diacritics(ink):
+    """去掉贴着行顶的孤立小墨点（重音、变音符、i 的点）。
+
+    为什么必须去：整行识别模型对带重音的大写字母一律丢音（É→E：连清晰
+    渲染的 «ÉLECTRIQUE» 都认成 «ELECTRIQUE»）。原稿图里重音墨点在，
+    候选字体按「无重音文本」渲染出来没有 —— 那个 8px 高的小墨点把原稿
+    整行墨迹框增高了 14%（69px vs 56px），宽高比和字重统计全被拉偏，正确
+    字体（Helvetica 系）的 geoFit 从 0.93 掉到 0.68、排名掉出前十。
+    重音不是字形特征（É 与 E 的差别只是上面的装饰），两边都去掉后同口径
+    比对：实测 Helvetica / Swansea / NimbusSans 包揽前三（之前第一名是
+    Franklin Gothic Book 0.83）。
+    判据（连通块）：高 < 整行高 40%、宽 < 整行高 60%、且贴行顶 30% 以内，
+    再要求「宽扁」（宽 ≥ 高 × 1.15）—— 锐音 ´ / 抑音 ` / 长音 ˆ 都是宽扁的
+    一撇，而 i 的点、分音符的单颗点近似圆形（实测 i 点 9×10，宽高比 0.90；
+    É 的重音 18×14，宽高比 1.29），这一条把 i 点挡在外面，英文稿不会被误删。
+    正常字母（含 I / l 这种窄字）都高出整行一半，也不会误删。
+    """
+    if not ink.any():
+        return ink
+    n_lab, lab, stats, _ = cv2.connectedComponentsWithStats(
+        ink.astype(np.uint8), connectivity=8
+    )
+    if n_lab <= 3:
+        return ink
+    ys = np.nonzero(ink.any(axis=1))[0]
+    th = int(ys.max() - ys.min() + 1)
+    top = int(ys.min())
+    if th <= 0:
+        return ink
+    # 向量化判定（这个函数每个候选字体每行都要跑一遍，逐个标签 np.nonzero
+    # 会让 18 行长文的字体比对从十几秒拖到两分钟、接口直接 500）
+    hh = stats[1:, cv2.CC_STAT_HEIGHT]
+    ww = stats[1:, cv2.CC_STAT_WIDTH]
+    yy = stats[1:, cv2.CC_STAT_TOP]
+    bad = (
+        (hh < th * 0.4)
+        & (ww < th * 0.6)
+        & ((yy - top) < th * 0.3)
+        & (ww >= hh * 1.15)
+    )
+    if not bad.any():
+        return ink
+    lut = np.concatenate(([False], bad))
+    out = ink & ~lut[lab]
+    return out if out.any() else ink
+
+
+def line_feature(gray, want_stats=True, strip=True):
     """把一行图的墨迹框裁出来，归一化后算 64×12 分块密度向量。
 
     按墨迹包围盒归一化是关键：这样字号、导出缩放都被消掉，
@@ -584,6 +631,8 @@ def line_feature(gray, want_stats=True):
     俄语长文会直接顶爆接口的 30 秒超时）。
     """
     ink = gray < 128
+    if strip:
+        ink = strip_top_diacritics(ink)
     ys, xs = ink.nonzero()
     if len(xs) == 0:
         return None, None, None
@@ -617,10 +666,12 @@ def _pil_font(path, size, index=0):
     from PIL import ImageFont
 
     f = ImageFont.truetype(str(path), int(size), index=int(index or 0))
-    # 上限 600：一套字体十来个字重 × 几十个候选就到顶。
+    # 上限 2000：本机一台机器上 780 多个 face，整行比对一轮就会把它们
+    # 全开一遍。旧上限 600 会在这一轮中途清空缓存，紧接着的切片比对
+    # 又把中大字体（十几 MB）重新读一遍 —— 实测一轮比对因此多花好几秒。
     # 超了整体清空而不是做 LRU —— 重建一次只有几百毫秒，
     # 维护链表反而更容易出 bug。
-    if len(_FONT_OBJ_CACHE) >= 600:
+    if len(_FONT_OBJ_CACHE) >= 2000:
         _FONT_OBJ_CACHE.clear()
     _FONT_OBJ_CACHE[key] = f
     return f
@@ -950,6 +1001,28 @@ def compare_line_fonts(png_path, targets, candidates, slices=None,
     if gray_full is None:
         return []
 
+    # 只有原稿里真有「宽扁的顶部重音墨点」（OCR 丢重音的稿子，实测 É→E）时，
+    # 才启用重音清理 —— 两边（原稿行图 / 候选渲染图）同口径去掉重音再比。
+    # 一般稿子不跑这一步，耗时和原来完全一样。
+    clean_top = False
+    try:
+        for t in targets:
+            g0 = gray_full
+            bx0 = t.get("box")
+            if bx0:
+                l0, t0, r0, b0 = [int(round(v)) for v in bx0]
+                g0 = gray_full[max(0, t0):min(gray_full.shape[0], b0),
+                               max(0, l0):min(gray_full.shape[1], r0)]
+            a0 = g0 < 128
+            if a0.any() and int(strip_top_diacritics(a0).sum()) != int(a0.sum()):
+                clean_top = True
+                break
+    except Exception:  # noqa: BLE001
+        clean_top = False
+
+    def lf(img, want_stats=True):
+        return line_feature(img, want_stats, strip=clean_top)
+
     def orient(g):
         """竖排整列 → 逆时针 90° 变横条，才能和横排渲染的候选字体比形状。"""
         if vertical and g.size:
@@ -969,7 +1042,7 @@ def compare_line_fonts(png_path, targets, candidates, slices=None,
         text = str(t.get("text") or "")
         g = orient(g)
         g, text = trim_lead_symbol(g, text)
-        vec, stats, cheap = line_feature(g)
+        vec, stats, cheap = lf(g)
         if vec is None:
             continue
         v = vec.ravel()
@@ -1049,7 +1122,7 @@ def compare_line_fonts(png_path, targets, candidates, slices=None,
                     rimg = render_line(path, text, index)
                     if rimg is None:
                         continue
-                    cv, _, ccheap = line_feature(rimg, want_stats=False)
+                    cv, _, ccheap = lf(rimg, want_stats=False)
                     if cv is None:
                         continue
                     got = (
@@ -1136,7 +1209,7 @@ def compare_line_fonts(png_path, targets, candidates, slices=None,
             if img is None:
                 keep = False
                 break
-            cv, cstats, ccheap = line_feature(img, want_stats=True)
+            cv, cstats, ccheap = lf(img, want_stats=True)
             if cv is None or cstats is None:
                 keep = False
                 break
@@ -1543,6 +1616,60 @@ def find_row_bands(small):
             joined.append([a, b])
     runs = joined
 
+    # 重音 / 变音符不能单独成行：并回它所属的那一行。
+    # 大写字母上方的重音（É 的撇、Ê 的帽）和字身之间常常隔着 3~8px 白缝，
+    # y 投影上是两条独立段，第一级分段会把重音当成独立一行 —— 实测一份
+    # 4 行法语标签：行数变 5（多出一个只有重音的空行），字身那一行的整行框
+    # 从重音下方切开（É → E），后面「文字对不上 / 字体比对全被门槛淘汰 / 恢复位置错一行」
+    # 全都是这一处连带出来的。
+    # 只在三条同时满足时才并：比邻行矮一大半、横向宽度远小于邻行（重音只占
+    # 一个字的宽度）、横向落在邻行范围里，且离邻行够近。普通短行（比如居中
+    # 的小字副标题）又宽又高，不满足前两条，不会被误并。
+    if len(runs) >= 2 and getattr(small, "ndim", 0) == 2:
+        try:
+            ink2 = small > 127
+            xcols = [np.flatnonzero(ink2[a:b + 1].any(axis=0)) for a, b in runs]
+            changed = True
+            while changed and len(runs) >= 2:
+                changed = False
+                for i in range(len(runs)):
+                    a, b = runs[i]
+                    xi = xcols[i]
+                    if xi.size == 0:
+                        continue
+                    h = b - a + 1
+                    hit = -1
+                    for j in (i - 1, i + 1):
+                        if j < 0 or j >= len(runs):
+                            continue
+                        aj, bj = runs[j]
+                        xj = xcols[j]
+                        if xj.size == 0:
+                            continue
+                        hj = bj - aj + 1
+                        gap = (a - bj - 1) if j < i else (aj - b - 1)
+                        if h >= hj * 0.55:
+                            continue
+                        if gap > max(4, int(hj * 0.3)):
+                            continue
+                        if (xi.max() - xi.min() + 1) > (xj.max() - xj.min() + 1) * 0.2:
+                            continue
+                        inside = int(((xi >= xj.min()) & (xi <= xj.max())).sum())
+                        if inside < xi.size * 0.85:
+                            continue
+                        hit = j
+                        break
+                    if hit >= 0:
+                        runs[hit][0] = min(runs[hit][0], a)
+                        runs[hit][1] = max(runs[hit][1], b)
+                        xcols[hit] = np.union1d(xcols[hit], xi)
+                        del runs[i]
+                        del xcols[i]
+                        changed = True
+                        break
+        except Exception:  # noqa: BLE001
+            pass
+
     # 碎片段（选区外框残留 / 孤立标点 / 装饰线）不单独成行。
     # 判据用「远矮于正常行」的绝对尺度：正常渲染是 4x（0.5pt = 2px），
     # 真实文字连上伸下伸也不会低于 8px；小画布按高度 3% 收缩，避免误伤。
@@ -1836,35 +1963,74 @@ def find_col_bands(small):
     return [[w - b, w - a] for [a, b] in bands_y]
 
 
-def render_geometry(shapes, w: int, h: int, out_path: str, ss: int = 3,
-                    orientation: str = "h") -> dict:
-    """按 Illustrator 回传的路径几何自己画一张位图。
+def estimate_skew_mask(mask, lo=-30.0, hi=30.0, step=2.0, max_w=640.0):
+    """从**渲染位图**的 y 投影找摆正角（cv2 约定：正数 = 逆时针）。
 
-    这一步替代了原先「让 AI 导出 PNG」的做法。那个做法在真实文档上会卡死：
-    doc.exportFile 配临时画板，导出期间 UI 线程被占住，evalScript 的回调
-    永远不回来（面板停在「正在读取选区」）。自己画没有这个风险，也不会改
-    用户文档（不用增删画板）。
+    为什么不沿用锚点 PCA：锚点云的主方向受两层干扰，
+      1. 每个字形自己的笔画把协方差往「各向同性」拉；
+      2. 多行文字的行间距（近似垂直于行）贡献第二主轴。
+    实测用户这份名片稿（4 行西文、整体旋转约 10°），PCA 只估出 5.1°，
+    照着转一半，剩余 5° 让 y 投影上四行的墨迹彻底粘连 →
+    find_row_bands 只切出 1 段 → 整块三行叠图送进 OCR → 读出空串和
+    「20.26 20.27」「Rawe0.18」这类碎片，字体相似度最高只有 0.456。
 
-    填充规则用 even-odd（子路径累加按位异或）：转曲文字的「口」「日」这类
-    内外轮廓天然是奇偶关系，实测与 Illustrator 显示一致。
-    先按 ss 倍超采样再缩回，得到接近真实渲染的抗锯齿边缘，OCR 更稳。
+    位图投影没有这两个问题：文字摆正时墨迹在 y 方向上最「集中」，
+    用 sum(p²)/sum(p)（投影集中度）做目标函数，扫一遍角度取最大即可。
+    纯几何、无 OCR，几十次 warpAffine 在缩到 640px 宽的图上不到 100ms。
+
+    只有当最优角度相对 0° 有明显提升（>=3%）才返回，否则返回 0.0：
+    水平稿、单行稿、斜体稿都不会被误摆正（历史稿零影响）。
     """
-    W, H = int(w), int(h)
-    if W <= 0 or H <= 0:
-        raise ValueError("画布尺寸非法")
+    ink = (mask > 127).astype(np.uint8)
+    if int(ink.sum()) == 0:
+        return 0.0
+    h, w = ink.shape
+    s = min(1.0, max_w / float(w))
+    if s < 1.0:
+        ink = cv2.resize(
+            ink, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA
+        )
+        ink = (ink > 0.25).astype(np.uint8)
+    hh, ww = ink.shape
+    center = (ww / 2.0, hh / 2.0)
 
-    # 倾斜稿摆正。旋转的是几何点而不是位图：没有插值损失，控制柄也一起转，
-    # 贝塞尔形状不变形。小角度/主轴不可靠时 skew 保持 None，走原路径。
-    #
-    # estimate_skew 的判据是「横排行的水平主轴」，对竖排列不成立
-    # （它会把竖着的一列笔画当成倾斜行）。竖排直接跳过摆正，
-    # 让位图和 doc 坐标保持原始关系，避免把稿子转歪。
-    vertical = orientation == "v"
-    angle, ratio = (0.0, 0.0) if vertical else estimate_skew(shapes)
-    skew = None
-    if not vertical and abs(angle) >= 5.0 and ratio >= 4.0 and len(shapes) >= 8:
-        shapes, W, H, skew = rotate_geometry(shapes, W, H, angle)
+    def score(deg):
+        M = cv2.getRotationMatrix2D(center, float(deg), 1.0)
+        rot = cv2.warpAffine(
+            ink, M, (ww, hh), flags=cv2.INTER_NEAREST, borderValue=0
+        )
+        p = rot.sum(axis=1).astype(np.float64)
+        return float((p * p).sum()) / (float(p.sum()) + 1.0)
 
+    base = score(0.0)
+    best_a, best_s = 0.0, base
+    # 先粗扫（2°/步）定位大致角度，再在它附近细扫（0.25°/步）。
+    # 全范围 0.25° 细扫要 240 次 warpAffine，粗+细两轮只要 30+17 次，
+    # 精度一样（实测 8° / 15° 都能落到 0.1° 以内）。
+    coarse = []
+    for a in np.arange(lo, hi + 1e-6, step):
+        if abs(a) < 1e-9:
+            continue
+        v = score(float(a))
+        coarse.append((v, float(a)))
+        if v > best_s:
+            best_s, best_a = v, float(a)
+    if coarse:
+        cand = sorted(coarse, reverse=True)[:3]
+        for _v, mid in cand:
+            a = mid - step
+            while a <= mid + step + 1e-9:
+                v = score(float(a))
+                if v > best_s:
+                    best_s, best_a = v, float(a)
+                a += 0.25
+    if best_s < base * 1.03:
+        return 0.0
+    return best_a
+
+
+def _draw_geometry(shapes, W: int, H: int, ss: int):
+    """把轮廓按 even-odd 画成 W×H 的墨迹位图，并给出每条轮廓的像素框。"""
     ss = max(1, min(4, int(ss)))
     bw, bh = W * ss, H * ss
     canvas = np.zeros((bh, bw), dtype=np.uint8)
@@ -1921,6 +2087,48 @@ def render_geometry(shapes, w: int, h: int, out_path: str, ss: int = 3,
             )
 
     small = cv2.resize(canvas * 255, (W, H), interpolation=cv2.INTER_AREA)
+    return small, boxes
+
+
+def render_geometry(shapes, w: int, h: int, out_path: str, ss: int = 3,
+                    orientation: str = "h") -> dict:
+    """按 Illustrator 回传的路径几何自己画一张位图。
+
+    这一步替代了原先「让 AI 导出 PNG」的做法。那个做法在真实文档上会卡死：
+    doc.exportFile 配临时画板，导出期间 UI 线程被占住，evalScript 的回调
+    永远不回来（面板停在「正在读取选区」）。自己画没有这个风险，也不会改
+    用户文档（不用增删画板）。
+
+    填充规则用 even-odd（子路径累加按位异或）：转曲文字的「口」「日」这类
+    内外轮廓天然是奇偶关系，实测与 Illustrator 显示一致。
+    先按 ss 倍超采样再缩回，得到接近真实渲染的抗锯齿边缘，OCR 更稳。
+    """
+    W, H = int(w), int(h)
+    if W <= 0 or H <= 0:
+        raise ValueError("画布尺寸非法")
+
+    # 倾斜稿摆正。旋转的是几何点而不是位图：没有插值损失，控制柄也一起转，
+    # 贝塞尔形状不变形。估角用位图投影搜索（见 estimate_skew_mask 的说明），
+    # 不再用锚点 PCA —— PCA 在「多行 + 字形自转」的稿上会低估一半角度，
+    # 照着转一半反而让行投影仍然粘连，症状就是「读不出字」。
+    #
+    # 竖排跳过摆正：投影搜索的判据是「横排行的水平主轴」，对竖排列不成立。
+    vertical = orientation == "v"
+    skew = None
+    if vertical or len(shapes) < 8:
+        angle = 0.0
+    else:
+        # 粗渲染一遍只为估角：ss=1，填充面积是最终图的 1/9，代价很小
+        probe, _ = _draw_geometry(shapes, W, H, 1)
+        angle = estimate_skew_mask(probe)
+    if abs(angle) >= 1.0:
+        # rotate_geometry 内部按 th = -deg 旋转文档坐标，实测「传位图估出的
+        # 角度本身」正好把行摆平（deg=+a → 位图角度归 0，deg=-a 会加倍）。
+        shapes, W, H, skew = rotate_geometry(shapes, W, H, angle)
+
+    ss = max(1, min(4, int(ss)))
+    small, boxes = _draw_geometry(shapes, W, H, ss)
+
     img = 255 - small  # 白底黑字：OCR 与向量化都按这个口径
     if not cv2.imwrite(out_path, img):
         raise RuntimeError("位图写入失败：%s" % out_path)

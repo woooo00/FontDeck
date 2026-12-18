@@ -1,0 +1,26 @@
+# FontDeck 匿名使用统计服务（Cloudflare Worker + D1）
+#
+# 部署步骤见 README.md。
+# database_id 先填占位值，执行 `wrangler d1 create fontdeck_stats` 后把返回的
+# database_id 换进来；本地 `wrangler dev` 用 --local 模拟，不校验这个值。
+
+name = "fontdeck-stats"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "fontdeck_stats"
+database_id = "218e1f63-d54c-416e-804b-e344aa008501"
+
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = true
+
+[vars]
+# 插件上报 / 读取摘要时带的 key（打包进插件，只能防误刷，防不了刻意刷）
+REPORT_KEY = "fdk_853ff68aee7e0254c4429c34562459bf"
+# 看板访问口令（只你自己知道；可改成自己的，或用 wrangler secret put ADMIN_TOKEN）
+ADMIN_TOKEN = "fda_8a2214c4c8046ff36cd4a8b6"

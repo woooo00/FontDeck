@@ -1,0 +1,17 @@
+# Cloudflare Pages 部署配置（国内网络 workers.dev 直连被墙，改走 *.pages.dev，国内可直连）
+# 用法：在 stats/pages 目录下
+#   npx wrangler pages deploy public
+# 接口逻辑全部在 functions/[[path]].js 里转发给 ../../src/worker.js（与 Worker 版共用一份代码）。
+
+name = "fontdeck-stats"
+pages_build_output_dir = "public"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "fontdeck_stats"
+database_id = "218e1f63-d54c-416e-804b-e344aa008501"
+
+[vars]
+REPORT_KEY = "fdk_853ff68aee7e0254c4429c34562459bf"
+ADMIN_TOKEN = "fda_8a2214c4c8046ff36cd4a8b6"
