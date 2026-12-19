@@ -23,6 +23,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
@@ -38,9 +39,19 @@ namespace FontDeckSetup
 {
     internal static class Program
     {
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
         [STAThread]
         private static void Main(string[] args)
         {
+            try
+            {
+                SetProcessDPIAware();
+            }
+            catch (Exception)
+            {
+            }
             try
             {
                 /* GitHub 只收 TLS 1.2+；.NET Framework 默认可能还是老协议 */
@@ -64,6 +75,206 @@ namespace FontDeckSetup
         public string LocalZip;
     }
 
+    /** 圆角面板：白色卡片 + 淡紫描边，和官网的 Bento 风格保持一致 */
+    internal sealed class RoundedPanel : Panel
+    {
+        public int Radius = 16;
+        public Color BorderColor = Color.FromArgb(234, 231, 244);
+
+        public RoundedPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            ApplyRegion();
+        }
+
+        private GraphicsPath MakePath()
+        {
+            GraphicsPath path = new GraphicsPath();
+            int d = Math.Max(2, Radius * 2);
+            if (Width <= 0 || Height <= 0)
+            {
+                return path;
+            }
+            path.AddArc(0, 0, d, d, 180, 90);
+            path.AddArc(Width - d, 0, d, d, 270, 90);
+            path.AddArc(Width - d, Height - d, d, d, 0, 90);
+            path.AddArc(0, Height - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        private void ApplyRegion()
+        {
+            if (Width <= 0 || Height <= 0)
+            {
+                return;
+            }
+            using (GraphicsPath path = MakePath())
+            {
+                Region = new Region(path);
+            }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.Clear(BackColor);
+            using (GraphicsPath path = MakePath())
+            using (Pen pen = new Pen(BorderColor, 1f))
+            {
+                e.Graphics.DrawPath(pen, path);
+            }
+        }
+    }
+
+    /** 圆角进度条：轨道淡紫、进度条靛紫渐变 */
+    internal sealed class ModernProgressBar : Control
+    {
+        private int percent;
+
+        public int Percent
+        {
+            get { return percent; }
+            set
+            {
+                int v = value < 0 ? 0 : (value > 100 ? 100 : value);
+                if (v != percent)
+                {
+                    percent = v;
+                    Invalidate();
+                }
+            }
+        }
+
+        public ModernProgressBar()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        private static GraphicsPath RoundRect(RectangleF r, float radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            float d = radius * 2f;
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.Clear(Parent != null ? Parent.BackColor : Color.White);
+
+            RectangleF track = new RectangleF(0, 0, Width, Height);
+            float radius = Height / 2f;
+            using (GraphicsPath trackPath = RoundRect(track, radius))
+            using (SolidBrush trackBrush = new SolidBrush(Color.FromArgb(237, 233, 249)))
+            {
+                e.Graphics.FillPath(trackBrush, trackPath);
+            }
+
+            if (percent <= 0)
+            {
+                return;
+            }
+
+            float fillW = Math.Max(Height, Width * percent / 100f);
+            if (fillW > Width)
+            {
+                fillW = Width;
+            }
+            RectangleF fill = new RectangleF(0, 0, fillW, Height);
+            using (GraphicsPath fillPath = RoundRect(fill, radius))
+            using (LinearGradientBrush brush = new LinearGradientBrush(
+                new RectangleF(0, 0, Math.Max(1, Width), Height),
+                Color.FromArgb(124, 92, 252),
+                Color.FromArgb(91, 69, 232),
+                0f))
+            {
+                e.Graphics.FillPath(brush, fillPath);
+            }
+        }
+    }
+
+    /** 圆角主按钮：不可点时自动变浅，悬停略亮 */
+    internal sealed class ModernButton : Button
+    {
+        private static readonly Color Accent = Color.FromArgb(91, 69, 232);
+
+        public ModernButton()
+        {
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            BackColor = Accent;
+            ForeColor = Color.White;
+            Cursor = Cursors.Hand;
+            Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            EnabledChanged += delegate { RefreshLook(); };
+            MouseEnter += delegate { if (Enabled) BackColor = Color.FromArgb(108, 86, 242); };
+            MouseLeave += delegate { RefreshLook(); };
+        }
+
+        public void RefreshLook()
+        {
+            BackColor = Enabled ? Accent : Color.FromArgb(205, 200, 228);
+            ForeColor = Enabled ? Color.White : Color.FromArgb(247, 245, 252);
+            Invalidate();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (Width > 0 && Height > 0)
+            {
+                using (GraphicsPath path = new GraphicsPath())
+                {
+                    int d = Math.Min(Width, Height);
+                    path.AddArc(0, 0, d, d, 180, 90);
+                    path.AddArc(Width - d, 0, d, d, 270, 90);
+                    path.AddArc(Width - d, Height - d, d, d, 0, 90);
+                    path.AddArc(0, Height - d, d, d, 90, 90);
+                    path.CloseFigure();
+                    Region = new Region(path);
+                }
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.Clear(Parent != null ? Parent.BackColor : Color.White);
+            Rectangle r = new Rectangle(0, 0, Width, Height);
+            using (GraphicsPath path = new GraphicsPath())
+            {
+                int d = Math.Min(Width, Height);
+                path.AddArc(0, 0, d, d, 180, 90);
+                path.AddArc(Width - d, 0, d, d, 270, 90);
+                path.AddArc(Width - d, Height - d, d, d, 0, 90);
+                path.AddArc(0, Height - d, d, d, 90, 90);
+                path.CloseFigure();
+                using (SolidBrush fill = new SolidBrush(BackColor))
+                {
+                    e.Graphics.FillPath(fill, path);
+                }
+            }
+            TextRenderer.DrawText(e.Graphics, Text, Font, r, ForeColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
     internal sealed class SetupForm : Form
     {
         private const string REPO = "woooo00/FontDeck";
@@ -79,9 +290,10 @@ namespace FontDeckSetup
         private Label lblHead;
         private Label lblSub;
         private Label lblStatus;
-        private ProgressBar bar;
+        private Label lblPct;
+        private ModernProgressBar bar;
         private TextBox txtLog;
-        private Button btnMain;
+        private ModernButton btnMain;
 
         private bool finished;
 
@@ -106,53 +318,156 @@ namespace FontDeckSetup
             }
 
             Text = "FontDeck 安装程序";
-            ClientSize = new Size(500, 404);
+            float scale = 1f;
+            try
+            {
+                using (Graphics gg = Graphics.FromHwnd(IntPtr.Zero))
+                {
+                    scale = gg.DpiX / 96f;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            Func<int, int> S = delegate(int v) { return (int)Math.Round(v * scale); };
+
+            ClientSize = new Size(S(560), S(472));
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            BackColor = Color.White;
+            MinimizeBox = false;
+            BackColor = Color.FromArgb(245, 244, 250);
             Font = new Font("Microsoft YaHei UI", 9f);
+            DoubleBuffered = true;
+
+            /* 顶栏：图标 + 标题，和官网浅色 Bento 风格统一 */
+            Panel header = new Panel();
+            header.Dock = DockStyle.Top;
+            header.Height = S(88);
+            header.BackColor = Color.White;
+            header.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                using (Pen pen = new Pen(Color.FromArgb(234, 231, 244), 1f))
+                {
+                    pe.Graphics.DrawLine(pen, 0, header.Height - 1, header.Width, header.Height - 1);
+                }
+            };
+            Controls.Add(header);
+
+            PictureBox logo = new PictureBox();
+            logo.SetBounds(S(24), S(18), S(52), S(52));
+            logo.BackColor = Color.Transparent;
+            logo.SizeMode = PictureBoxSizeMode.Zoom;
+            try
+            {
+                Icon exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (exeIcon != null)
+                {
+                    Icon = exeIcon;
+                    logo.Image = exeIcon.ToBitmap();
+                }
+            }
+            catch (Exception)
+            {
+            }
+            header.Controls.Add(logo);
 
             lblHead = new Label();
             lblHead.Text = "FontDeck";
-            lblHead.Font = new Font("Microsoft YaHei UI", 19f, FontStyle.Bold);
-            lblHead.ForeColor = Color.FromArgb(24, 24, 32);
-            lblHead.SetBounds(22, 16, 456, 38);
-            Controls.Add(lblHead);
+            lblHead.Font = new Font("Microsoft YaHei UI", 20f, FontStyle.Bold);
+            lblHead.ForeColor = Color.FromArgb(23, 21, 31);
+            lblHead.SetBounds(S(90), S(16), S(280), S(38));
+            header.Controls.Add(lblHead);
 
             lblSub = new Label();
             lblSub.Text = "Illustrator 字体管理插件 · 一键安装";
-            lblSub.ForeColor = Color.FromArgb(120, 120, 132);
-            lblSub.SetBounds(24, 56, 456, 20);
-            Controls.Add(lblSub);
+            lblSub.ForeColor = Color.FromArgb(103, 99, 122);
+            lblSub.Font = new Font("Microsoft YaHei UI", 9.5f);
+            lblSub.SetBounds(S(92), S(53), S(320), S(22));
+            header.Controls.Add(lblSub);
+
+            RoundedPanel badge = new RoundedPanel();
+            badge.Radius = S(14);
+            badge.BackColor = Color.FromArgb(240, 236, 255);
+            badge.BorderColor = Color.FromArgb(240, 236, 255);
+            badge.SetBounds(S(440), S(29), S(96), S(28));
+            header.Controls.Add(badge);
+
+            Label lblBadge = new Label();
+            lblBadge.Text = "Win 10 / 11";
+            lblBadge.Font = new Font("Microsoft YaHei UI", 8f, FontStyle.Bold);
+            lblBadge.ForeColor = Color.FromArgb(91, 69, 232);
+            lblBadge.BackColor = Color.Transparent;
+            lblBadge.TextAlign = ContentAlignment.MiddleCenter;
+            lblBadge.Dock = DockStyle.Fill;
+            badge.Controls.Add(lblBadge);
+
+            /* 主卡片：状态 + 进度 + 日志 */
+            RoundedPanel card = new RoundedPanel();
+            card.Radius = S(18);
+            card.BackColor = Color.White;
+            card.BorderColor = Color.FromArgb(234, 231, 244);
+            card.SetBounds(S(24), S(104), S(512), S(272));
+            Controls.Add(card);
 
             lblStatus = new Label();
             lblStatus.Text = "正在准备…";
-            lblStatus.ForeColor = Color.FromArgb(60, 60, 72);
-            lblStatus.SetBounds(24, 92, 456, 22);
-            Controls.Add(lblStatus);
+            lblStatus.ForeColor = Color.FromArgb(31, 27, 49);
+            lblStatus.Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold);
+            lblStatus.AutoSize = false;
+            lblStatus.TextAlign = ContentAlignment.MiddleLeft;
+            lblStatus.SetBounds(S(24), S(18), S(360), S(26));
+            card.Controls.Add(lblStatus);
 
-            bar = new ProgressBar();
-            bar.SetBounds(24, 118, 452, 16);
-            bar.Minimum = 0;
-            bar.Maximum = 100;
-            Controls.Add(bar);
+            lblPct = new Label();
+            lblPct.Text = "0%";
+            lblPct.ForeColor = Color.FromArgb(91, 69, 232);
+            lblPct.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            lblPct.AutoSize = false;
+            lblPct.TextAlign = ContentAlignment.MiddleRight;
+            lblPct.SetBounds(S(404), S(18), S(84), S(26));
+            card.Controls.Add(lblPct);
+
+            bar = new ModernProgressBar();
+            bar.SetBounds(S(24), S(52), S(464), S(10));
+            card.Controls.Add(bar);
+
+            Label lblLogTitle = new Label();
+            lblLogTitle.Text = "安装日志";
+            lblLogTitle.ForeColor = Color.FromArgb(141, 137, 160);
+            lblLogTitle.Font = new Font("Microsoft YaHei UI", 8.5f);
+            lblLogTitle.SetBounds(S(24), S(78), S(200), S(18));
+            card.Controls.Add(lblLogTitle);
+
+            RoundedPanel logWrap = new RoundedPanel();
+            logWrap.Radius = S(10);
+            logWrap.BackColor = Color.FromArgb(248, 247, 253);
+            logWrap.BorderColor = Color.FromArgb(239, 236, 248);
+            logWrap.SetBounds(S(24), S(100), S(464), S(150));
+            card.Controls.Add(logWrap);
 
             txtLog = new TextBox();
             txtLog.Multiline = true;
             txtLog.ReadOnly = true;
             txtLog.ScrollBars = ScrollBars.Vertical;
-            txtLog.BorderStyle = BorderStyle.FixedSingle;
-            txtLog.BackColor = Color.FromArgb(248, 248, 251);
-            txtLog.ForeColor = Color.FromArgb(70, 70, 82);
+            txtLog.BorderStyle = BorderStyle.None;
+            txtLog.BackColor = Color.FromArgb(248, 247, 253);
+            txtLog.ForeColor = Color.FromArgb(94, 90, 114);
             txtLog.Font = new Font("Consolas", 8.5f);
-            txtLog.SetBounds(24, 148, 452, 196);
-            Controls.Add(txtLog);
+            txtLog.SetBounds(S(12), S(10), S(440), S(130));
+            logWrap.Controls.Add(txtLog);
 
-            btnMain = new Button();
+            Label lblHint = new Label();
+            lblHint.Text = "安装完成后请完全退出并重新打开 Illustrator";
+            lblHint.ForeColor = Color.FromArgb(141, 137, 160);
+            lblHint.Font = new Font("Microsoft YaHei UI", 8.5f);
+            lblHint.SetBounds(S(26), S(416), S(370), S(24));
+            Controls.Add(lblHint);
+
+            btnMain = new ModernButton();
             btnMain.Text = "请稍候…";
             btnMain.Enabled = false;
-            btnMain.SetBounds(376, 356, 100, 32);
+            btnMain.SetBounds(S(420), S(408), S(116), S(40));
             btnMain.Click += OnMainButton;
             Controls.Add(btnMain);
 
@@ -234,6 +549,7 @@ namespace FontDeckSetup
             Ui(delegate
             {
                 lblStatus.Text = s;
+                lblStatus.ForeColor = Color.FromArgb(31, 27, 49);
             });
         }
 
@@ -245,9 +561,8 @@ namespace FontDeckSetup
             int v = lo + (hi - lo) * pct / 100;
             Ui(delegate
             {
-                if (v < bar.Minimum) v = bar.Minimum;
-                if (v > bar.Maximum) v = bar.Maximum;
-                bar.Value = v;
+                bar.Percent = v;
+                lblPct.Text = v + "%";
             });
         }
 
@@ -305,13 +620,15 @@ namespace FontDeckSetup
                 Install(src, realVersion);
 
                 finished = true;
-                bar.Value = 100;
+                bar.Percent = 100;
+                lblPct.Text = "100%";
                 Status("安装完成");
                 Log("");
                 Log("下一步：完全退出 Illustrator（不是只关掉面板），再重新打开。");
                 Log("面板入口：窗口 > 扩展功能 > FontDeck");
                 Ui(delegate
                 {
+                    lblStatus.ForeColor = Color.FromArgb(24, 145, 98);
                     btnMain.Text = "完成";
                     btnMain.Enabled = true;
                 });
@@ -326,6 +643,7 @@ namespace FontDeckSetup
                 Log("日志已存到：" + LogPath);
                 Ui(delegate
                 {
+                    lblStatus.ForeColor = Color.FromArgb(214, 72, 72);
                     btnMain.Text = "关闭";
                     btnMain.Enabled = true;
                 });

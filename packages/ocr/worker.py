@@ -42,6 +42,7 @@ import json
 import math
 import os
 import sys
+import time
 
 import cv2
 import numpy as np
@@ -356,6 +357,180 @@ def recognize_crops(engine, png_path: str, boxes, pad: int, dump_dir: str = "") 
     return out
 
 
+def _space_char_width(ch):
+    """估算一个字符在无空格行里的相对字宽（em），用于把像素间隙映射回字符边界。"""
+    if ch.isspace():
+        return 0.35
+    if ("\u3400" <= ch <= "\u9fff") or ("\uf900" <= ch <= "\ufaff"):
+        return 1.0
+    if ch.isdigit():
+        return 0.55
+    if ch.isupper():
+        return 0.85 if ch in "WM" else 0.68
+    if ch.islower():
+        return 0.55
+    return 0.4
+
+
+def restore_spaces_line(gray, text):
+    """修正整行 OCR 的两个空格问题：全角空格 U+3000、中文行整句丢空格。
+
+    为什么不能只靠 OCR：RapidOCR 在中文转曲行上倾向把空格全部吞掉
+    （实测「WT-675 黑金 产品丝印图 20260309」输出零空格），
+    有时又吐 U+3000。空格转曲后没有轮廓，OCR 丢它是常态。
+    图像里空格是真实存在的「列间隙」，所以从几何上把它找回来：
+      1) 列投影切出墨迹段，相邻段之间的空白列数即间隙；
+      2) 正常字内间隙中位数 * 2.4 与行高 * 0.27 取大者作为阈值，
+         超过阈值的间隙就是空格候选（FangSong 个别字内间隙达 0.38 行高，
+         用中位数相对阈值才能不误判）；
+      3) 按中英文字符相对字宽把间隙的 x 位置映射到 OCR 字符边界，
+         并且不在两个 ASCII 字母/数字之间插空格（避免拆断 WT-675）。
+    """
+    raw = str(text or "")
+    norm = " ".join(raw.replace("\u3000", " ").split())
+    if " " in norm:
+        return norm
+    if not any("\u3400" <= c <= "\u9fff" or "\uf900" <= c <= "\ufaff" for c in norm):
+        return norm
+    if gray is None or gray.size == 0:
+        return norm
+    ink = (gray < 128).astype(np.uint8)
+    nz = np.flatnonzero(ink.sum(axis=0) > 0)
+    if nz.size < 4:
+        return norm
+    rows = np.flatnonzero(ink.sum(axis=1) > 0)
+    if rows.size == 0:
+        return norm
+    line_h = int(rows.max() - rows.min() + 1)
+    left, right = int(nz.min()), int(nz.max()) + 1
+    br = np.flatnonzero(np.diff(nz) > 1)
+    starts = np.r_[nz[0], nz[br + 1]]
+    ends = np.r_[nz[br], nz[-1]] + 1
+    gaps = [(int(ends[i]), int(starts[i + 1] - ends[i]))
+            for i in range(len(starts) - 1)]
+    if not gaps:
+        return norm
+    med = float(np.median([d for _, d in gaps]))
+    thr = max(0.27 * line_h, 2.4 * med)
+    cand = [(a + d / 2.0, d) for a, d in gaps if d >= thr]
+    if not cand:
+        return norm
+    chars = [c for c in norm if not c.isspace()]
+    if len(chars) < 2:
+        return norm
+    widths = [_space_char_width(c) for c in chars]
+    total = float(sum(widths)) + len(cand) * 0.35
+    span = float(right - left)
+    boundaries = []
+    wi = 0
+    cum = 0.0
+    consumed_spaces = 0
+    for center, _d in cand:
+        target = (center - left) / span * total
+        while wi < len(chars) and cum + widths[wi] < target:
+            cum += widths[wi]
+            wi += 1
+        if wi <= 0 or wi >= len(chars):
+            continue
+        a, b = chars[wi - 1], chars[wi]
+        if a.isascii() and b.isascii():
+            continue
+        if wi not in boundaries:
+            boundaries.append(wi)
+        # 每确认一个空格，其占用的额外宽度计 0.35em
+        consumed_spaces += 1
+        cum = float(sum(widths[:wi])) + consumed_spaces * 0.35
+    if not boundaries:
+        return norm
+    bset = set(boundaries)
+    out = []
+    for i, c in enumerate(chars, 1):
+        out.append(c)
+        if i in bset:
+            out.append(" ")
+    return "".join(out)
+
+
+def restore_dash_symbols(gray, text):
+    """恢复 OCR 吞掉的西文长破折号「—」。
+
+    转曲后的 em dash 是一条细长横条，RapidOCR 在英文行里常直接吞掉
+    （实测「Invoice #A-1039 — Paid」输出成普通空格），或降级成短连字符。
+    做法很保守：列投影里只挑「宽 ≥ 0.72 行高、高 ≤ 0.25 行高、
+    宽高比 ≥ 3.5、且左右都有明显间隙」的孤立横条，再按相对字宽把横条
+    中心位置映射回 OCR 文本里最近的空格的短横线；找不到位置就不动。
+    """
+    s = str(text or "")
+    if not s or gray is None or gray.size == 0:
+        return s
+    ink = (gray < 128).astype(np.uint8)
+    nz = np.flatnonzero(ink.sum(axis=0) > 0)
+    if nz.size < 4:
+        return s
+    rows_y = np.flatnonzero(ink.sum(axis=1) > 0)
+    if rows_y.size == 0:
+        return s
+    h = int(rows_y.max() - rows_y.min() + 1)
+    left, right = int(nz.min()), int(nz.max()) + 1
+    br = np.flatnonzero(np.diff(nz) > 1)
+    starts = np.r_[nz[0], nz[br + 1]]
+    ends = np.r_[nz[br], nz[-1]] + 1
+    bars = []
+    for i in range(len(starts)):
+        a, b = int(starts[i]), int(ends[i])
+        bw = b - a
+        blk = ink[:, a:b]
+        ys = np.flatnonzero(blk.sum(axis=1) > 0)
+        if ys.size == 0:
+            continue
+        bh = int(ys.max() - ys.min() + 1)
+        fill = float(blk.sum()) / float(bw * max(1, bh))
+        if not (bw >= 0.72 * h and bh <= 0.25 * h and bw / max(1.0, bh) >= 3.5 and fill >= 0.30):
+            continue
+        gap_l = a - (int(ends[i - 1]) if i > 0 else a)
+        gap_r = (int(starts[i + 1]) if i + 1 < len(starts) else b) - b
+        if gap_l >= 0.12 * h and gap_r >= 0.12 * h:
+            bars.append((a + b) / 2.0)
+    if not bars or s.count("—") >= len(bars):
+        return s
+    chars = list(s)
+    total = float(sum(_space_char_width(c) for c in chars))
+    if total <= 0:
+        return s
+    centers = []
+    cum = 0.0
+    for c in chars:
+        w = _space_char_width(c)
+        centers.append((cum + w / 2.0) / total)
+        cum += w
+    span = float(right - left)
+    out = chars[:]
+    changed = False
+    for bc in bars:
+        f = (bc - left) / span
+        best = None
+        for i, c in enumerate(out):
+            if c in "-–—" and abs(centers[i] - f) < 0.10:
+                d = abs(centers[i] - f)
+                if best is None or d < best[0]:
+                    best = (d, i)
+        if best is not None:
+            if out[best[1]] != "—":
+                out[best[1]] = "—"
+                changed = True
+            continue
+        best = None
+        for i, c in enumerate(out):
+            if c == " " and abs(centers[i] - f) < 0.12:
+                d = abs(centers[i] - f)
+                if best is None or d < best[0]:
+                    best = (d, i)
+        if best is not None:
+            out[best[1]] = " — "
+            changed = True
+    return "".join(out) if changed else s
+
+
 def recognize_lines(engine, png_path, boxes, pad: int = 3,
                     vertical: bool = False) -> list:
     """整行识别：把一整行的图直接交给行识别器，而不是切成一个个「字」。
@@ -426,6 +601,21 @@ def recognize_lines(engine, png_path, boxes, pad: int = 3,
         )
         best = dict(best)
         best["box"] = [l, t, r, b]
+        try:
+            gsp = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            raw_text = str(best.get("text") or "")
+            # OCR 偶尔把西文斜杠/连字符/等号识别成全角字符，统一回 ASCII，
+            # 否则候选字体渲染时宽度对不上（实测 Courier 行丢成 2 字误差）。
+            raw_text = raw_text.translate(
+                str.maketrans("／－＝＋％＃＆", "/-=+%#&")
+            )
+            fixed = restore_spaces_line(gsp, raw_text)
+            fixed = restore_dash_symbols(gsp, fixed)
+            if fixed != str(best.get("text") or ""):
+                best["textRaw"] = str(best.get("text") or "")
+                best["text"] = fixed
+        except Exception:  # noqa: BLE001
+            pass
         # 行级几何统计：字宽比 / 墨迹密度 / 倾角。
         # 「字体不对」类问题靠这三个量一眼定位 —— 字宽差太多是选错字族，
         # 密度差太多是选错字重，倾角差太多是选错斜体。
@@ -710,6 +900,216 @@ def render_line(path, text, index=0):
         return None
 
 
+# ---------- 预渲染字形缓存（ASCII 字形图集） ----------
+# 用户提议：把所有已装字体的 26 个字母（大小写）提前渲染好存着，
+# 比对时直接拼行，省掉每个候选每行一次的 PIL 渲染。
+# 落盘格式：每字体一个 npz，紧凑保存二值化字形位图 + 相对基线偏移/advance；
+# 只存派生位图，不分发字体轮廓。key 含字体路径、mtime、size、算法版本，
+# 字体文件变了/版本变了自动失效重建。
+GLYPH_ATLAS_VERSION = 3
+GLYPH_ATLAS_CHARS = (
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "abcdefghijklmnopqrstuvwxyz"
+    "0123456789"
+    " .,:;!?-_/\\()[]{}&%#@+=*'\"<>|~^$"
+    "\u2014\u2013\u00d7\u00b0\u2022\u00b7\u2026"
+)
+_ATLAS_MEM = {}
+_ATLAS_MISS = set()
+
+
+def glyph_cache_dir():
+    d = os.environ.get("FONTDECK_GLYPH_CACHE_DIR")
+    if not d:
+        base = os.environ.get("LOCALAPPDATA")
+        if base:
+            d = os.path.join(base, "FontDeck", "recover", "glyph-atlas")
+        else:
+            d = os.path.join(os.path.expanduser("~"), ".cache", "fontdeck-glyph-atlas")
+    return d
+
+
+def glyph_atlas_path(path, index=0):
+    import hashlib
+
+    try:
+        st = os.stat(str(path))
+        sig = "%s|%s|%s|%s|%s|%s" % (
+            os.path.abspath(str(path)), st.st_mtime_ns, st.st_size,
+            int(index or 0), GLYPH_ATLAS_VERSION, GLYPH_ATLAS_CHARS,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    key = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:20]
+    return os.path.join(glyph_cache_dir(), key + ".npz")
+
+
+def build_glyph_atlas(path, index=0, size=96):
+    """生成单个字体的 ASCII 字形图集并落盘。返回缓存路径。"""
+    from PIL import Image, ImageDraw
+
+    out_path = glyph_atlas_path(path, index)
+    if not out_path:
+        return None
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    f = _pil_font(path, size, index)
+    metas = {}
+    chunks = []
+    total_bytes = 0
+    for ch in GLYPH_ATLAS_CHARS:
+        try:
+            adv = float(f.getlength(ch))
+            bb = f.getbbox(ch)
+            if not bb:
+                continue
+            w, h = int(bb[2] - bb[0]) + 24, int(bb[3] - bb[1]) + 24
+            if w <= 0 or h <= 0 or w > 600 or h > 600:
+                continue
+            im = Image.new("L", (w, h), 255)
+            ImageDraw.Draw(im).text((12 - bb[0], 12 - bb[1]), ch, font=f, fill=0)
+            arr = np.array(im)
+            ink = arr < 128
+            ys, xs = ink.nonzero()
+            if len(xs) == 0:
+                metas[ch] = {
+                    "adv": adv, "x": 0, "y": 0, "w": 0, "h": 0,
+                    "off": int(total_bytes), "n": 0, "nb": 0,
+                }
+                continue
+            gx0, gy0 = int(xs.min()), int(ys.min())
+            gx1, gy1 = int(xs.max()) + 1, int(ys.max()) + 1
+            sub = ink[gy0:gy1, gx0:gx1]
+            # 相对绘制原点（x=0, y=0 = ascender top）的左上角偏移：
+            # 单字图里绘制原点在 (12-bb[0], 12-bb[1])，紧致墨迹起点在 (gx0, gy0)，
+            # 减掉绘制原点才是相对文本排版原点的位置。
+            ox = int(gx0 - (12 - bb[0]))
+            oy = int(gy0 - (12 - bb[1]))
+            packed = np.packbits(sub.ravel())
+            metas[ch] = {
+                "adv": adv, "x": ox, "y": oy,
+                "w": int(sub.shape[1]), "h": int(sub.shape[0]),
+                "off": int(total_bytes), "n": int(sub.size),
+                "nb": int(packed.size),
+            }
+            chunks.append(packed)
+            total_bytes += int(packed.size)
+        except Exception:  # noqa: BLE001
+            continue
+    if not chunks:
+        return None
+    bits = np.concatenate(chunks).astype(np.uint8)
+    meta_bytes = json.dumps({"v": GLYPH_ATLAS_VERSION, "size": size, "glyphs": metas},
+                            ensure_ascii=False).encode("utf-8")
+    tmp = out_path + ".tmp.npz"
+    np.savez_compressed(tmp, meta=np.frombuffer(meta_bytes, dtype=np.uint8), bits=bits)
+    try:
+        os.replace(tmp, out_path)
+    except Exception:  # noqa: BLE001
+        try:
+            os.remove(tmp)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+    return out_path
+
+
+def _load_glyph_atlas(path, index=0):
+    key = (str(path), int(index or 0))
+    if key in _ATLAS_MEM:
+        return _ATLAS_MEM[key]
+    if key in _ATLAS_MISS:
+        return None
+    ap = glyph_atlas_path(path, index)
+    if not ap or not os.path.exists(ap):
+        _ATLAS_MISS.add(key)
+        return None
+    try:
+        z = np.load(ap, allow_pickle=False)
+        meta = json.loads(bytes(z["meta"].tolist()).decode("utf-8"))
+        bits = z["bits"]
+        atlas = (meta.get("glyphs") or {}, bits)
+        _ATLAS_MEM[key] = atlas
+        return atlas
+    except Exception:  # noqa: BLE001
+        _ATLAS_MISS.add(key)
+        return None
+
+
+def _compose_from_atlas(atlas, text, path=None, index=0):
+    """用字形图集拼一行（与 render_line 同样的白底黑字、四周留 12px）。
+
+    字符位置优先用 PIL 的整段前缀宽度（带 kerning），避免逐字 advance
+    累加在长行里产生十几像素累计偏移；没有字体对象时退回逐字 advance。
+    """
+    glyphs, bits = atlas
+    placed = []
+    pen = 0.0
+    try:
+        f = _pil_font(path, 96, index) if path is not None else None
+    except Exception:  # noqa: BLE001
+        f = None
+    for i, ch in enumerate(text):
+        g = glyphs.get(ch)
+        if g is None:
+            return None
+        if f is not None:
+            try:
+                pen = float(f.getlength(text[: i]))
+            except Exception:  # noqa: BLE001
+                pass
+        if g["n"] > 0:
+            placed.append((pen, g))
+        if f is None:
+            pen += float(g.get("adv") or 0.0)
+    if not placed:
+        return None
+    min_x = None
+    min_y = None
+    max_x = None
+    max_y = None
+    for pen_x, g in placed:
+        x0 = int(round(pen_x + g["x"]))
+        y0 = int(g["y"])
+        x1 = x0 + g["w"]
+        y1 = y0 + g["h"]
+        min_x = x0 if min_x is None else min(min_x, x0)
+        min_y = y0 if min_y is None else min(min_y, y0)
+        max_x = x1 if max_x is None else max(max_x, x1)
+        max_y = y1 if max_y is None else max(max_y, y1)
+    if min_x is None or max_x <= min_x or max_y <= min_y:
+        return None
+    W = int(max_x - min_x) + 24
+    H = int(max_y - min_y) + 24
+    if W <= 0 or H <= 0 or W > 20000 or H > 4000:
+        return None
+    canvas = np.full((H, W), 255, dtype=np.uint8)
+    for pen_x, g in placed:
+        off, nb, n = int(g["off"]), int(g["nb"]), int(g["n"])
+        packed = bits[off: off + nb]
+        mask = np.unpackbits(packed)[:n].reshape(int(g["h"]), int(g["w"])).astype(bool)
+        x0 = int(round(pen_x + g["x"])) - min_x + 12
+        y0 = int(g["y"]) - min_y + 12
+        region = canvas[y0:y0 + int(g["h"]), x0:x0 + int(g["w"])]
+        if region.shape != mask.shape:
+            return None
+        region[mask] = 0
+    return canvas
+
+
+def render_line_cached(path, text, index=0):
+    """优先用预渲染字形图集拼行；非 ASCII/图集缺失时回退 PIL 整行渲染。
+
+    只给字体比对的候选渲染用；真值合成与切片渲染仍走原始 PIL 路径。
+    输出与 render_line 同口径（白底、灰阶阈值化后 line_feature 可比）。
+    """
+    atlas = _load_glyph_atlas(path, index)
+    if atlas is not None:
+        img = _compose_from_atlas(atlas, text, path, index)
+        if img is not None:
+            return img
+    return render_line(path, text, index)
+
+
 def render_slice(path, text, index=0, size=160):
     """渲染一小段文本（1~4 个字符），给切片级比对用。
 
@@ -953,6 +1353,50 @@ def consistency_penalty(src, cand, k_width=2.0, k_weight=2.0, k_slant=3.0):
             * math.exp(-k_slant * abs(da)))
 
 
+def _ncc_prep(gray, height=64):
+    """为保留字距的等高归一化 NCC 准备紧致二值图（高度 64，宽度保比例）。"""
+    ink = (gray < 128).astype(np.float32)
+    ys, xs = ink.nonzero()
+    if len(xs) == 0:
+        return None
+    tight = ink[ys.min(): ys.max() + 1, xs.min(): xs.max() + 1]
+    h, w = tight.shape
+    if h <= 0 or w <= 0:
+        return None
+    nw = max(1, int(round(w * height / float(h))))
+    if nw > 8000:
+        return None
+    return cv2.resize(tight, (nw, height), interpolation=cv2.INTER_AREA)
+
+
+def _padded_ncc(a, b):
+    """横向对齐后的整行归一化互相关（保留字符内部形状与相对间距）。
+
+    旧实现等高后不拉伸、右侧补零比较。实测长行只要字宽差 2%
+    （如 HarmonyOS Sans Black 真身 widthFit 0.98），整行 30px 的累计
+    宽度漂移就会把 NCC 从 0.95 压到 0.43，反而让宽度更接近但字形
+    不同的候选（Avenir Black 0.77）靠 NCC 反超真身。
+    因此这里先把候选横向缩放到与源行同宽再算 NCC：整体字宽差异
+    交给已有的 widthFit/geoFit 处理，NCC 专注判断字形与字距分布。
+    实测修完后真身 NCC：C04 0.43→0.95、C21 0.35→0.97，
+    而误判候选仍是 0.64~0.76，区分度明显恢复。
+    """
+    if a is None or b is None or a.size == 0 or b.size == 0:
+        return 0.0
+    W, H = a.shape[1], a.shape[0]
+    if b.shape[1] != W or b.shape[0] != H:
+        interp = cv2.INTER_AREA if b.shape[1] > W else cv2.INTER_LINEAR
+        b = cv2.resize(b, (W, H), interpolation=interp)
+    A = a.astype(np.float32)
+    B = b.astype(np.float32)
+    A = A - A.mean()
+    B = B - B.mean()
+    den = float(np.linalg.norm(A) * np.linalg.norm(B))
+    if den <= 1e-9:
+        return 0.0
+    return float((A * B).sum() / den)
+
+
 def compare_line_fonts(png_path, targets, candidates, slices=None,
                        vertical=False):
     """用整行形状比对候选字体，支持多行加权。
@@ -1053,6 +1497,7 @@ def compare_line_fonts(png_path, targets, candidates, slices=None,
             text,
             stats,
             cheap,
+            _ncc_prep(g),
         ))
     if not feats:
         return []
@@ -1115,11 +1560,11 @@ def compare_line_fonts(png_path, targets, candidates, slices=None,
             index = int(c.get("index") or 0)
             acc, used = 0.0, 0.0
             pairs = []
-            for v, n, w, text, stats, cheap in probe:
+            for v, n, w, text, stats, cheap, _ncc_src in probe:
                 key = (path, index, text)
                 got = cache.get(key)
                 if got is None:
-                    rimg = render_line(path, text, index)
+                    rimg = render_line_cached(path, text, index)
                     if rimg is None:
                         continue
                     cv, _, ccheap = lf(rimg, want_stats=False)
@@ -1201,11 +1646,12 @@ def compare_line_fonts(png_path, targets, candidates, slices=None,
     refined = []
     for rec in short:
         acc, used = 0.0, 0.0
+        acc_ncc, used_ncc = 0.0, 0.0
         keep = True
         cstats_list = []
         # 精排：这里才渲染**全部行**并补算昂贵的行级统计（字宽、斜体度、倾角）
-        for v, n, w, text, stats, cheap in feats:
-            img = render_line(rec["path"], text, rec["index"])
+        for v, n, w, text, stats, cheap, ncc_src in feats:
+            img = render_line_cached(rec["path"], text, rec["index"])
             if img is None:
                 keep = False
                 break
@@ -1232,6 +1678,12 @@ def compare_line_fonts(png_path, targets, candidates, slices=None,
                 break
             acc += w * cos * (0.85 + 0.15 * consistency_penalty(stats, cstats))
             used += w
+            # NCC 对字距/词位极敏感，用真实 PIL 整行渲染算（图集拼行有亚像素
+            # 舍入差异，长行会累计几像素）；只在入围的 ~180 个候选上多渲染一次。
+            ncc_img = render_line(rec["path"], text, rec["index"])
+            ncc_val = _padded_ncc(ncc_src, _ncc_prep(ncc_img if ncc_img is not None else img))
+            acc_ncc += w * ncc_val
+            used_ncc += w
         if not keep or used <= 0:
             continue
 
@@ -1277,6 +1729,12 @@ def compare_line_fonts(png_path, targets, candidates, slices=None,
             # 实测这组权重下真身（切片 0.989 / 整行 0.888）能把靠粗笔画
             # 取胜的 JhengHei Bold（0.963 / 0.902）压下去。
             base = 0.8 * sfit + 0.2 * base
+        ncc_avg = acc_ncc / max(1e-9, used_ncc)
+        # NCC 修正：等高不拉伸、保留字距的词位相关性。误判成别的字族时
+        # 字距/词位对不上，NCC 明显偏低（实测 Segoe UI 0.537 vs 误判体 0.306），
+        # 作为 0.7 倍权重乘性修正，修正幅度足以翻掉 2%~5% 的错误领先，
+        # 又不改变原本就领先 10%+ 的明确答案。
+        score = base * (0.5 + 0.5 * geo) * (1.0 + 0.7 * max(0.0, ncc_avg))
         refined.append({
             "id": rec["id"],
             # 老分区分度极低（Top1 与 Top2 常只差 0.1%，等于噪声），
@@ -1284,13 +1742,14 @@ def compare_line_fonts(png_path, targets, candidates, slices=None,
             # 实测一份细体英文稿，JhengHei Bold 靠老分微弱领先，
             # 但它的字重差 9%、字宽差 5%；Open Sans Medium 字重吻合
             # 99.6%、字宽比 0.9988 —— 真身显然是后者。
-            "score": base * (0.5 + 0.5 * geo),
+            "score": score,
             "base": base,
             "sliceFit": round(sfit, 4) if sfit is not None else None,
             "weightFit": round(wfit, 4),
             "widthFit": round(dfit, 4),
             "geoFit": round(geo, 4),
             "widthRatio": round(ca / src_aspect, 4) if src_aspect > 0 else 0.0,
+            "ncc": round(acc_ncc / max(1e-9, used_ncc), 4),
         })
     if not refined:
         # 最后一道兜底：门槛组合仍有办法把全库淘汰（例如源端 angle 异常）。
@@ -2149,7 +2608,250 @@ def render_geometry(shapes, w: int, h: int, out_path: str, ss: int = 3,
     }
 
 
+def run_warm_atlas(req_path: str) -> int:
+    """后台预渲染本机字体索引里的 ASCII 字形图集。
+
+    独立子进程运行（服务启动后由 Node 侧 spawn，不阻塞常驻 OCR 进程）。
+    只处理当前设备实际扫描到的字体 face；已存在的跳过，字体更新后
+    key 里的 mtime/size/版本号变化会自动重建。已有图集缺失时运行时
+    仍可回退 PIL 整行渲染，所以即使预热没跑完功能也不受影响。
+    """
+    t0 = time.time()
+    built = skipped = failed = 0
+    total = 0
+    try:
+        with open(req_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        faces = raw.get("faces") if isinstance(raw, dict) else raw
+        if not isinstance(faces, list):
+            faces = []
+        seen = set()
+        for item in faces:
+            if not isinstance(item, dict):
+                continue
+            p = str(item.get("path") or "")
+            fi = int(item.get("index") or 0)
+            if not p or not os.path.exists(p):
+                continue
+            k = (os.path.abspath(p), fi)
+            if k in seen:
+                continue
+            seen.add(k)
+            total += 1
+            ap = glyph_atlas_path(p, fi)
+            if ap and os.path.exists(ap):
+                skipped += 1
+                continue
+            try:
+                if build_glyph_atlas(p, fi):
+                    built += 1
+                else:
+                    failed += 1
+            except Exception:  # noqa: BLE001
+                failed += 1
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("warm_atlas failed: %s\n" % e)
+        return 1
+    finally:
+        try:
+            if req_path and os.path.basename(req_path).startswith("fontdeck-atlas-"):
+                os.remove(req_path)
+        except Exception:  # noqa: BLE001
+            pass
+    sys.stdout.write(
+        "glyph-atlas warm done total=%d built=%d skipped=%d failed=%d %.1fs\n"
+        % (total, built, skipped, failed, time.time() - t0)
+    )
+    sys.stdout.flush()
+    return 0
+
+
+def _likefont_line_candidates(gray, lines) -> list:
+    """按行把渲染图切成单字（英文等孤立字形场景）。
+
+    识字体网手动拼字要求每个字图背景白、字黑、且所有字保持同一缩放比例。
+    对拉丁字母印刷体，连通域通常正好一个字母一块；只有连通域数量与行文字
+    数（去空白）完全一致时才采用，避免把中文偏旁/粘连字拆错。
+    """
+    H, W = gray.shape[:2]
+    out = []
+    for ln in lines or []:
+        try:
+            raw_text = str(ln.get("text") or "")
+            text = "".join(ch for ch in raw_text if not ch.isspace())
+            box = ln.get("box") or []
+            l, t, r, b = [float(v) for v in box[:4]]
+        except Exception:  # noqa: BLE001
+            continue
+        if not text or len(text) < 2:
+            continue
+        l, r = sorted((l, r))
+        t, b = sorted((t, b))
+        x0 = max(0, int(round(l)))
+        y0 = max(0, int(round(t)))
+        x1 = min(W, int(round(r)))
+        y1 = min(H, int(round(b)))
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            continue
+        crop = gray[y0:y1, x0:x1]
+        if crop.size == 0:
+            continue
+        # 用四边中位亮度判断底色，不按整体均值：粗体单字的墨迹面积可能超过一半
+        border = np.concatenate([crop[0, :], crop[-1, :], crop[:, 0], crop[:, -1]])
+        if float(np.median(border)) < 127.0:
+            crop = 255 - crop
+        lh = y1 - y0
+        ink = (crop < 160).astype(np.uint8)
+        n, _labels, stats, _cents = cv2.connectedComponentsWithStats(ink, 8)
+        comps = []
+        for i in range(1, n):
+            x, y, w, h, area = stats[i]
+            if area < 6:
+                continue
+            # 过滤 i/j 的点、标点等细小部件；只保留字身高度足够的块
+            if h < max(8, int(round(0.22 * lh))):
+                continue
+            comps.append((x0 + int(x), y0 + int(y), x0 + int(x + w), y0 + int(y + h), int(area)))
+        if not comps:
+            continue
+        comps.sort(key=lambda c: (c[0] + c[2]) * 0.5)
+        if len(comps) != len(text):
+            continue
+        for ch, (gl, gt, gr, gb, area) in zip(text, comps):
+            out.append({"text": ch, "box": [gl, gt, gr, gb], "area": area})
+    return out
+
+
+def glyph_crops(png_path: str, items, lines=None) -> list:
+    """为在线识字体准备单字裁剪图（白底黑字、同字号线统一缩放）。
+
+    识字体网手动拼字的字图不是各自拉满画布：它要求同一行所有字按同一比例
+    缩放、居中放在白底画布里（它按字的相对大小/字高判断字体）。旧实现把每个
+    字单独缩到最长边 110px，还按整字平均亮度反色、10% 补边会带进相邻字母，
+    粗斜体英文会识别成完全无关的字体。现在：
+      1. 优先用 lines 文本 + 连通域把拉丁行精确切成单字（不走会粘连的 OCR 框）；
+      2. 裁切不再向外扩到相邻字，底色按四边像素判断；
+      3. 所有选中字共用同一缩放比例，居中放到同宽白底画布（近似识字体网页）。
+    items: [{"text": "滚", "box": [l, t, r, b]}, ...]；lines: [{"text","box"}...]。
+    返回 [{"text", "dataUrl", "w", "h"}]，裁不出来的条目直接跳过。
+    """
+    raw = cv2.imread(png_path, cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        raise ValueError("cannot_read_image")
+    if raw.ndim == 3:
+        if raw.shape[2] == 4:
+            alpha = raw[:, :, 3:4].astype(np.float32) / 255.0
+            rgb = raw[:, :, :3].astype(np.float32)
+            img = (rgb * alpha + 255.0 * (1.0 - alpha)).astype(np.uint8)
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = raw
+    H, W = gray.shape[:2]
+
+    candidates = _likefont_line_candidates(gray, lines)
+    # 行切字没结果（中文/连字/多行复杂排版）时退回 OCR 单字框
+    for it in items or []:
+        try:
+            text = str(it.get("text") or "")
+            box = it.get("box") or []
+            l, t, r, b = [float(v) for v in box[:4]]
+        except Exception:  # noqa: BLE001
+            continue
+        if not text or len(text) != 1 or text.isspace():
+            continue
+        l, r = sorted((l, r))
+        t, b = sorted((t, b))
+        candidates.append({"text": text, "box": [l, t, r, b], "area": max(1.0, (r - l) * (b - t))})
+
+    # 去重；I/l/1、O/0/o 形近易被 OCR 标错，优先选不混淆的字母
+    ambiguous = set("Il1|0Oo")
+    uniq = []
+    seen = set()
+    for c in candidates:
+        ch = c["text"]
+        if ch in seen or ch in ambiguous:
+            continue
+        seen.add(ch)
+        uniq.append(c)
+    # 复杂字形（墨迹面积大）信息量更大：优先取面积最大的 4 个，再按从左到右排
+    if len(uniq) > 4:
+        uniq.sort(key=lambda c: -float(c.get("area", 0)))
+        uniq = uniq[:4]
+        uniq.sort(key=lambda c: (c["box"][0], c["box"][1]))
+    if not uniq:
+        return []
+
+    crops = []
+    for c in uniq:
+        l, t, r, b = c["box"]
+        x0 = max(0, int(round(l)))
+        y0 = max(0, int(round(t)))
+        x1 = min(W, int(round(r)))
+        y1 = min(H, int(round(b)))
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            continue
+        crop = gray[y0:y1, x0:x1]
+        if crop.size == 0:
+            continue
+        border = np.concatenate([crop[0, :], crop[-1, :], crop[:, 0], crop[:, -1]])
+        if float(np.median(border)) < 127.0:
+            crop = 255 - crop
+        # 去掉框内多余留白（OCR 框可能偏松），保留墨迹外 1px 抗锯齿边
+        ys, xs = np.where(crop < 160)
+        if len(xs) > 0:
+            tx0 = max(0, int(xs.min()) - 1)
+            ty0 = max(0, int(ys.min()) - 1)
+            tx1 = min(crop.shape[1], int(xs.max()) + 2)
+            ty1 = min(crop.shape[0], int(ys.max()) + 2)
+            crop = crop[ty0:ty1, tx0:tx1]
+        if crop.shape[0] < 2 or crop.shape[1] < 2:
+            continue
+        crops.append((c["text"], crop))
+    if not crops:
+        return []
+
+    # 所有字共用一个缩放比例：以字高中位数对齐到约 116px（与识字体网页接近）
+    med_h = float(np.median([c.shape[0] for _, c in crops]))
+    scale = 116.0 / max(1.0, med_h)
+    scale = max(0.05, min(3.0, scale))
+    resized = []
+    for text, crop in crops:
+        nw = max(1, int(round(crop.shape[1] * scale)))
+        nh = max(1, int(round(crop.shape[0] * scale)))
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+        resized.append((text, cv2.resize(crop, (nw, nh), interpolation=interp)))
+
+    # 同宽白底画布：字水平居中、底部留 10px、顶部随字高变化（和网页手动拼字一致）
+    canvas_w = max(234, max(rc.shape[1] for _, rc in resized) + 40)
+    out = []
+    for text, rc in resized:
+        nh, nw = rc.shape[:2]
+        canvas_h = nh + 36
+        canvas = np.full((canvas_h, canvas_w), 255, dtype=np.uint8)
+        px = (canvas_w - nw) // 2
+        py = canvas_h - 10 - nh
+        canvas[py:py + nh, px:px + nw] = rc
+        ok, buf = cv2.imencode(".png", canvas, [int(cv2.IMWRITE_PNG_COMPRESSION), 9])
+        if not ok:
+            continue
+        out.append({
+            "text": text,
+            "dataUrl": "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode("ascii"),
+            "w": int(canvas.shape[1]),
+            "h": int(canvas.shape[0]),
+        })
+    return out
+
+
 def main() -> int:
+    if "--warm-atlas" in sys.argv:
+        i = sys.argv.index("--warm-atlas")
+        if i + 1 >= len(sys.argv):
+            sys.stderr.write("missing --warm-atlas request json path\n")
+            return 2
+        return run_warm_atlas(sys.argv[i + 1])
     out = sys.stdout
     # Windows 下不显式指定编码，中文会按 GBK 输出，Node 侧读成乱码
     try:
@@ -2203,7 +2905,9 @@ def main() -> int:
             continue
 
         try:
-            if req.get("cmd") == "render":
+            if req.get("cmd") == "glyphcrops":
+                results = [{"glyphs": glyph_crops(req["png"], req.get("items") or [], req.get("lines") or [])}]
+            elif req.get("cmd") == "render":
                 info = render_geometry(
                     req.get("shapes") or [],
                     int(req.get("w", 0)),

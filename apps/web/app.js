@@ -2128,7 +2128,10 @@
 
   Array.prototype.forEach.call(tabs, function (t) {
     t.addEventListener("click", function () {
-      switchPane(t.getAttribute("data-pane"));
+      var target = t.getAttribute("data-pane");
+      /* 用户自己点页签离开「字体找回」：取消装完后自动跳回恢复转曲 */
+      if (target !== "fix") recFixOrigin = false;
+      switchPane(target);
     });
   });
 
@@ -2280,6 +2283,20 @@
   var recInkBottoms = {};
   /** ps 名 → 墨迹高/字号（em）。竖排字号按「单字墨迹高 ÷ 它」闭环 */
   var recInkHeights = {};
+  /**
+   * 恢复为可编辑文字后，原转曲对象怎么处理：
+   *   keep   = 保留（默认，最安全）
+   *   hide   = 隐藏（留在图层面板里，之后可手动显示找回）
+   *   delete = 删除
+   * 只在本次会话里记住选择，重新识别/重新渲染时保持。
+   */
+  var recSourceMode = "keep";
+  /** 从恢复转曲点「去字体找回」后置为 true：字体装好后自动回去重新比对 */
+  var recFixOrigin = false;
+  /** 刚通过字体找回装好的字体（ps / 家族名）：重新比对完成后自动选中它 */
+  var recInstalledHint = null;
+  /** 在线识字体请求序号：新一次识别开始后，旧的在线结果直接丢弃 */
+  var recOnlineSeq = 0;
 
   function rememberLifts(list) {
     for (var i = 0; list && i < list.length; i++) {
@@ -2639,19 +2656,22 @@
        */
       var lowConf = topScore > 0 && topScore < 0.9;
       html += '<div class="rec-line">';
+      html += '<div class="rec-line-head">';
+      html +=
+        '<span class="rec-line-title">' +
+        (d.orientation === "v" ? "整列识别结果" : "整行识别结果") +
+        "</span>";
+      html +=
+        '<span class="rec-line-score' +
+        (lowConf ? " is-low" : "") +
+        '">置信度 ' +
+        Math.round(topScore * 100) +
+        "%</span>";
       if (lowConf) {
         html +=
-          '<div class="rec-lowconf">置信度 ' +
-          Math.round(topScore * 100) +
-          "%，可能有错字，粘原文重算。</div>";
+          '<span class="rec-line-warn">可能有错字，粘原文重算</span>';
       }
-      html +=
-        '<div class="rec-line-label">' +
-        (d.orientation === "v" ? "整列识别结果" : "整行识别结果") + ' <span' +
-        (lowConf ? ' class="is-low"' : "") +
-        ">置信度 " +
-        Math.round(topScore * 100) +
-        "%</span></div>";
+      html += "</div>";
       html +=
         '<textarea id="recLineText" class="rec-line-input" rows="' +
         Math.min(4, Math.max(2, lines.length)) +
@@ -2672,8 +2692,10 @@
         html += '<div class="rec-splitbar">';
         html +=
           '<span class="rec-split-tip">字号或字体不一样？按空隙拆开</span>';
+        html += '<span class="rec-split-actions">';
         html += '<button type="button" class="rec-split-btn" data-n="2">2 段</button>';
         html += '<button type="button" class="rec-split-btn" data-n="3">3 段</button>';
+        html += "</span>";
         html += "</div>";
         html += '<div id="recSegBox" class="rec-segs"></div>';
       }
@@ -2718,15 +2740,33 @@
     html += '<div class="rec-paste' + (lowConf ? " is-alert" : "") + '">';
     html +=
       '<input id="recPasteInput" class="rec-paste-input" spellcheck="false" ' +
-      'placeholder="知道原文？粘贴整句，一键填回（含标点）">';
+      'placeholder="粘贴原文，一键填回（含标点）">';
     html += '<button class="btn" id="recPasteBtn">填入</button>';
     html += "</div>";
     html += '<div id="recPasteHint" class="rec-note" hidden></div>';
 
+    html += '<div class="rec-apply-card">';
+    html += '<div class="rec-source-row">';
+    html += '<label class="rec-source-label" for="recSourceMode">恢复后原转曲</label>';
+    html += '<select id="recSourceMode" class="rec-source-select">';
+    html +=
+      '<option value="keep"' +
+      (recSourceMode === "keep" ? " selected" : "") +
+      ">保留（默认）</option>";
+    html +=
+      '<option value="hide"' +
+      (recSourceMode === "hide" ? " selected" : "") +
+      ">隐藏</option>";
+    html +=
+      '<option value="delete"' +
+      (recSourceMode === "delete" ? " selected" : "") +
+      ">删除</option>";
+    html += "</select></div>";
+
     html += '<div class="rec-actions">';
     html += '<button class="btn primary" id="recApplyBtn">恢复为可编辑文字</button>';
     html += '<button class="btn" id="recRescanBtn">重新识别</button>';
-    html += "</div>";
+    html += "</div></div>";
 
     if (scan && scan.textFrames > 0) {
       html +=
@@ -2737,7 +2777,7 @@
     html +=
       '<div class="rec-note">数字化表示置信度，低于 32 的会标黄、空白的标红；' +
       "一格出现多个字也标黄（多半是切框把两字并在一起），用上面的粘贴框最快。" +
-      "改完字再点恢复；恢复出来的文字放在新图层，原转曲对象保持不动。</div>";
+      "改完字再点恢复；恢复出来的文字放在新图层，原转曲对象的保留 / 隐藏 / 删除由上方选项决定。</div>";
 
     /* 一键诊断日志：勾问题 → 生成 → 自动复制，直接粘给开发者 */
     html += '<div class="rec-feedback">';
@@ -2809,6 +2849,13 @@
     var repBtn = document.getElementById("recReportBtn");
     if (repBtn) repBtn.addEventListener("click", doReport);
 
+    var srcModeEl = document.getElementById("recSourceMode");
+    if (srcModeEl) {
+      srcModeEl.value = recSourceMode;
+      srcModeEl.addEventListener("change", function () {
+        recSourceMode = this.value || "keep";
+      });
+    }
     document
       .getElementById("recApplyBtn")
       .addEventListener("click", doRecoverApply);
@@ -2873,12 +2920,8 @@
         ui: {
           lineText: lineEl ? lineEl.value : "",
           fontName: fontSel ? fontSel.value : "",
-          /* 手动指定框会覆盖下拉，但是两个不同的元素 —— 不记下来就查不出
-             「面板显示 A、恢复用了 B」到底是谁给的 B */
-          fontManual: (function () {
-            var m = document.getElementById("recFontManual");
-            return m ? m.value : "";
-          })(),
+          /* 手动指定入口已移除，字段保留为空，兼容旧诊断日志结构 */
+          fontManual: "",
           requestedFont: (reportCtx.ui && reportCtx.ui.requestedFont) || "",
           autoSegment: !!(reportCtx.ui && reportCtx.ui.autoSegment),
           lastError: (reportCtx.ui && reportCtx.ui.lastError) || "",
@@ -3404,10 +3447,120 @@
     return out;
   }
 
+  /** 带着预填字体名跳到「字体找回」，装好后由字体找回自动切回并重新比对 */
+  function openFontFix(pref) {
+    recFixOrigin = !!(recScan && recChars);
+    switchPane("fix");
+    var input = document.getElementById("fixSearchInput");
+    var hint = document.getElementById("fixSearchHint");
+    if (input) {
+      input.value = pref || "";
+      try {
+        input.focus();
+        input.select();
+      } catch (e) {}
+      setTimeout(function () {
+        try {
+          if (input.scrollIntoView) input.scrollIntoView({ block: "center" });
+        } catch (e2) {}
+      }, 60);
+    }
+    if (hint) {
+      hint.classList.remove("is-err");
+      hint.textContent = recFixOrigin
+        ? "已带入当前推荐字体名，可改成原字体名后点「搜索」。装好后会自动回到「恢复转曲」并重新比对。"
+        : "";
+    }
+  }
+
+  /**
+   * 后台在线识字体（识字体网免费网页版）：只发最多 4 个代表字的裁剪图，
+   * 不阻塞本机恢复流程；失败就退回到上面的「去字体找回」手动搜索。
+   */
+  function runLikeFont(chars, lines) {
+    if (!recScan || !recScan.png) return;
+    var seq = ++recOnlineSeq;
+    var box0 = document.getElementById("recOnlineBox");
+    if (box0) {
+      box0.innerHTML =
+        '<div class="rec-online-head"><span class="rec-online-title">在线识字体</span>' +
+        '<span class="rec-online-note">正在后台用识字体网比对代表字…</span></div>';
+    }
+    postRetry(
+      API + "/api/recover/likefont",
+      { png: recScan.png, chars: chars || [], lines: lines || [] },
+      0
+    )
+      .then(function (r) {
+        return r.json().catch(function () {
+          return { ok: false, error: "在线识字体返回异常" };
+        });
+      })
+      .then(function (d) {
+        if (seq !== recOnlineSeq) return;
+        var el = document.getElementById("recOnlineBox");
+        if (!el) return;
+        if (!d || !d.ok || !d.fonts || !d.fonts.length) {
+          el.innerHTML =
+            '<div class="rec-online-head"><span class="rec-online-title">在线识字体</span>' +
+            '<span class="rec-online-note is-err">' +
+            esc((d && d.error) || "在线识字体没找到结果，可点上面「去字体找回」手动搜") +
+            "</span></div>";
+          return;
+        }
+        var list = d.fonts.slice(0, 12);
+        var h =
+          '<div class="rec-online-head"><span class="rec-online-title">在线识字体：' +
+          d.fonts.length +
+          ' 个候选</span><span class="rec-online-note">已用 ' +
+          esc((d.glyphs || []).join("、")) +
+          " 比对，点名字去字体找回</span></div>";
+        h += '<div class="rec-online-list">';
+        for (var i = 0; i < list.length; i++) {
+          var f = list[i] || {};
+          var sub = [];
+          if (f.version) sub.push(f.version);
+          if (f.license) sub.push(f.license);
+          h +=
+            '<button type="button" class="rec-online-item" data-name="' +
+            esc(f.title || "") +
+            '">' +
+            '<span class="rec-online-rank">' +
+            (i + 1) +
+            "</span>" +
+            '<span class="rec-online-name">' +
+            esc(f.title || "") +
+            "</span>" +
+            (sub.length
+              ? '<span class="rec-online-sub">' + esc(sub.join(" · ")) + "</span>"
+              : "") +
+            '<span class="rec-online-go">去字体找回</span>' +
+            "</button>";
+        }
+        h += "</div>";
+        el.innerHTML = h;
+        var items = el.querySelectorAll(".rec-online-item");
+        for (var j = 0; j < items.length; j++) {
+          items[j].addEventListener("click", function () {
+            openFontFix(this.getAttribute("data-name") || "");
+          });
+        }
+      })
+      .catch(function () {
+        if (seq !== recOnlineSeq) return;
+        var el = document.getElementById("recOnlineBox");
+        if (!el) return;
+        el.innerHTML =
+          '<div class="rec-online-head"><span class="rec-online-title">在线识字体</span>' +
+          '<span class="rec-online-note is-err">在线识字体这次没连上，可点上面「去字体找回」手动搜</span></div>';
+      });
+  }
+
   /** 猜原稿字体。慢（2 秒级），所以独立异步跑，不挡识别结果 */
   function doMatchFont(rec) {
     var host = document.getElementById("recFontBox");
     if (!host) return;
+    recOnlineSeq++;
 
     var payload = {
       png: recScan.png,
@@ -3514,7 +3667,8 @@
         /* 服务端给 12 个候选：字体识别是相似度推荐，真身常在第 7~10 位 */
         var top = list.slice(0, 12);
         if (top.length === 0) {
-          host.innerHTML = "";
+          host.innerHTML = '<div id="recOnlineBox" class="rec-online-box"></div>';
+          runLikeFont(payload.chars, payload.lines);
           return;
         }
 
@@ -3577,98 +3731,66 @@
             "</option>";
         }
         html += "</select>";
-        /*
-         * 推荐只是「最相似」，不是鉴定：真身常常排在第 7~10 位甚至更后
-         * （实测一份细体英文稿的正确答案 Arial 排第 7）。所以必须给一个
-         * 手动入口 —— 从本机 781 个 face 里直接搜名字，一秒解决。
-         */
+        /* 缺原字体入口：带当前推荐名跳到「字体找回」直接按名字搜，不占用恢复面板空间 */
         html +=
-          '<input id="recFontManual" class="rec-font-manual" ' +
-          'placeholder="推荐不准？输入字体名手动指定" autocomplete="off" />';
-        html += '<div id="recFontHits" class="rec-font-hits"></div>';
-        /* 说明文字不再渲染（用户要求精简）；下拉本身已表达「可以换字体」 */
+          '<div class="rec-missing-row">' +
+          '<span>本机没有原字体？</span>' +
+          '<button type="button" class="rec-missing-link" id="recMissingGo">去字体找回</button>' +
+          "</div>";
+        /* 在线识字体后台自动跑：本机字库没有原字体时，靠识字体网全量字库反查 */
+        html += '<div id="recOnlineBox" class="rec-online-box"></div>';
         host.innerHTML = html;
 
-        var manual = document.getElementById("recFontManual");
-        var hitsBox = document.getElementById("recFontHits");
-        var hitTimer = null;
-        if (manual && hitsBox) {
-          manual.addEventListener("input", function () {
-            if (hitTimer) clearTimeout(hitTimer);
-            var q = manual.value.trim();
-            if (!q) {
-              hitsBox.innerHTML = "";
-              return;
-            }
-            hitTimer = setTimeout(function () {
-              /* 多取一些：去重之后仍要凑够 12 条可选 */
-              fetch(API + "/api/fonts?q=" + encodeURIComponent(q) + "&limit=30")
-                .then(function (r) {
-                  return r.json();
-                })
-                .then(function (d) {
-                  /*
-                   * 同一款字体装两份时（本机用户目录 + 系统目录）会出现两条
-                   * 一模一样的记录，列表里重复看着像系统装坏了。按 PostScript
-                   * 名去重，只留一条。
-                   */
-                  var seen = {};
-                  var items = [];
-                  var all = d.items || [];
-                  for (var i = 0; i < all.length; i++) {
-                    var psKey = (all[i].postScriptName || "").toLowerCase();
-                    if (psKey && seen[psKey]) continue;
-                    if (psKey) seen[psKey] = 1;
-                    items.push(all[i]);
-                  }
-                  if (!items.length) {
-                    hitsBox.innerHTML =
-                      '<div class="rec-font-hit is-empty">本机没找到这个字体</div>';
-                    return;
-                  }
-                  var h = "";
-                  for (var i = 0; i < items.length; i++) {
-                    var it = items[i];
-                    /*
-                     * 存「显示名」而不是 PostScript 名：AI 侧是
-                     * app.textFonts.getByName(显示名)，"ArialMT" 找不到，
-                     * "Arial" / "Arial Bold" 才找得到。
-                     */
-                    var disp = it.familyZh || it.family || "";
-                    if (it.subfamily && it.subfamily !== "Regular") {
-                      disp += " " + it.subfamily;
-                    }
-                    var label = ((it.familyZh || it.family) + " " + (it.subfamily || "")).trim();
-                    h +=
-                      '<div class="rec-font-hit" data-ps="' +
-                      esc(disp) +
-                      '" data-alt="' +
-                      esc(disp) +
-                      '">' +
-                      esc(label) +
-                      "</div>";
-                  }
-                  hitsBox.innerHTML = h;
-                })
-                .catch(function () {
-                  hitsBox.innerHTML = "";
-                });
-            }, 220);
-          });
-          hitsBox.addEventListener("click", function (e) {
-            var t = e.target;
-            if (!t || !t.classList || !t.classList.contains("rec-font-hit")) return;
-            var ps = t.getAttribute("data-ps") || "";
-            var alt = t.getAttribute("data-alt") || "";
-            if (!ps) return;
-            manual.value = ps;
-            manual.setAttribute("data-alt", alt);
-            hitsBox.innerHTML =
-              '<div class="rec-font-hit is-picked">已指定：' + esc(alt) + "</div>";
+        host.setAttribute("data-best", top[0].postScriptName);
+
+        var missGoBtn = document.getElementById("recMissingGo");
+        if (missGoBtn) {
+          missGoBtn.addEventListener("click", function () {
+            var curSel = document.getElementById("recFontSel");
+            var curOpt = curSel && curSel.selectedIndex >= 0
+              ? curSel.options[curSel.selectedIndex]
+              : null;
+            var pref = curOpt
+              ? curOpt.getAttribute("data-alt") ||
+                curOpt.getAttribute("data-family") ||
+                ""
+              : (top[0].familyZh || top[0].family || top[0].postScriptName || "");
+            openFontFix(pref);
           });
         }
 
-        host.setAttribute("data-best", top[0].postScriptName);
+        /* 在线识字体后台自动尝试：不挡本机结果展示，失败由上面的手动入口兜底 */
+        runLikeFont(payload.chars, payload.lines);
+
+        /* 刚从字体找回装好并回来重新比对：如果新字体在推荐列表里，自动选中 */
+        if (recInstalledHint) {
+          var wantPs = String(recInstalledHint.ps || "").toLowerCase();
+          var wantFam = String(recInstalledHint.family || "").toLowerCase();
+          var hintName = recInstalledHint.name || recInstalledHint.family || "新字体";
+          var selNow = document.getElementById("recFontSel");
+          var picked = false;
+          if (selNow) {
+            for (var oi = 0; oi < selNow.options.length; oi++) {
+              var op = selNow.options[oi];
+              var opFam = String(op.getAttribute("data-family") || "").toLowerCase();
+              var opAlt = String(op.getAttribute("data-alt") || "").toLowerCase();
+              if (
+                (wantPs && String(op.value || "").toLowerCase() === wantPs) ||
+                (wantFam && (opFam === wantFam || opAlt === wantFam))
+              ) {
+                selNow.selectedIndex = oi;
+                picked = true;
+                break;
+              }
+            }
+          }
+          recStatus(
+            picked
+              ? "「" + hintName + "」已装好并选中，确认后点「恢复为可编辑文字」"
+              : "「" + hintName + "」已装好，但这次推荐的前 12 名里没有它；可在字体库确认已安装，或重新识别再试"
+          );
+          recInstalledHint = null;
+        }
 
         /* 整行 UI 已经渲染好（取消分段时要用），现在把分段结果重新摆到最前 */
         if (autoSegOk) renderSegments();
@@ -3700,6 +3822,12 @@
   function doRecoverApply() {
     var btn = document.getElementById("recApplyBtn");
     if (!btn || !recChars) return;
+
+    /* 原转曲处理方式：以当前下拉框为准，非法值一律回退保留 */
+    var recSrcModeEl = document.getElementById("recSourceMode");
+    var recSrcMode = recSrcModeEl ? recSrcModeEl.value : recSourceMode;
+    if (recSrcMode !== "hide" && recSrcMode !== "delete") recSrcMode = "keep";
+    recSourceMode = recSrcMode;
 
     var inputs = recResultEl.querySelectorAll(".rec-char input");
     var items = [];
@@ -3736,27 +3864,15 @@
       }
     }
 
-    /* 字体：手动指定的优先（推荐只是「最相似」，真身常不在前几名），
-       否则用推荐下拉里选中的那个；都没选就走 AI 当前默认字体 */
+    /* 字体直接用推荐下拉里选中的那个；都没选就走 AI 当前默认字体。
+       下拉里每一项都带 data-alt / data-family / data-full，AI 侧可以据此
+       做别名与家族回读校验。 */
     var sel = document.getElementById("recFontSel");
     var fontName = sel ? sel.value : "";
-    var fontAlt = "";
-    var fontFamily = "";
-    var fontFull = "";
-    var manual = document.getElementById("recFontManual");
-    if (manual && manual.value.trim()) {
-      fontName = manual.value.trim();
-      fontAlt = manual.getAttribute("data-alt") || "";
-      fontFamily = fontAlt;
-    } else {
-      /* AI 里有些字体的显示名与 PostScript 名不一致，带一个中文名做回退；
-         family/full 是给 AI 侧做「回读校验」用的：AI 找不到字体会静默换成
-         别的字体，只有家族名能可靠分辨「换族了」还是「只是别名不同」 */
-      var opt = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
-      fontAlt = opt ? opt.getAttribute("data-alt") || "" : "";
-      fontFamily = opt ? opt.getAttribute("data-family") || "" : "";
-      fontFull = opt ? opt.getAttribute("data-full") || "" : "";
-    }
+    var opt = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+    var fontAlt = opt ? opt.getAttribute("data-alt") || "" : "";
+    var fontFamily = opt ? opt.getAttribute("data-family") || "" : "";
+    var fontFull = opt ? opt.getAttribute("data-full") || "" : "";
 
     /*
      * 优先整行恢复：一行一个 item，空格和标点完整。
@@ -3850,8 +3966,9 @@
       items[oi].orientation = scanVertical() ? "v" : "h";
     }
     var arg = JSON.stringify(JSON.stringify(items));
+    var srcArg = JSON.stringify(recSrcMode);
 
-    evalJsx("fdRecoverApply(" + arg + ")", 45000)
+    evalJsx("fdRecoverApply(" + arg + "," + srcArg + ")", 45000)
       .then(function (r) {
         if (!r || !r.ok) throw new Error((r && r.error) || "恢复失败");
         reportCtx.apply = r;
@@ -3876,13 +3993,14 @@
               break;
             }
           }
-          recStatus(
-            fontErr
-              ? fontErr.replace("字体被替换:", "字体没应用上，实际用了 ") +
-                  "（本机 AI 里没有这个字体，换一个再恢复）"
-              : "有 " + r.errors.length + " 处问题：" + r.errors.slice(0, 2).join("；"),
-            true
-          );
+          var badMsg = fontErr
+            ? fontErr.replace("字体被替换:", "字体没应用上，实际用了 ") +
+              "（本机 AI 里没有这个字体：刚装好请完全退出 Illustrator 再打开；否则换一个字体，或点字体下拉下面的「去字体找回」）"
+            : "有 " + r.errors.length + " 处问题：" + r.errors.slice(0, 2).join("；");
+          if (r.sourceSkipped === "partial") {
+            badMsg += "；部分行没恢复成功，原转曲已保留（未执行隐藏 / 删除）";
+          }
+          recStatus(badMsg, true);
         } else if (
           r.calib &&
           r.calib.targetW > 0 &&
@@ -3896,6 +4014,21 @@
               " → " +
               r.calib.targetW +
               "pt），文字会偏小或偏挤：多半是识别文本缺字、字体不对，或稿子需要转正",
+            true
+          );
+        } else if (
+          r.sourceAction &&
+          r.sourceAction !== "keep" &&
+          r.sourceAffected > 0
+        ) {
+          recStatus(
+            r.sourceAction === "delete"
+              ? "已恢复为可编辑文字，并删除 " + r.sourceAffected + " 个原转曲对象"
+              : "已恢复为可编辑文字，并隐藏 " + r.sourceAffected + " 个原转曲对象"
+          );
+        } else if (r.sourceSkipped === "partial") {
+          recStatus(
+            "部分行没有恢复成功，原转曲已保留（未执行隐藏 / 删除）",
             true
           );
         }
@@ -4126,6 +4259,10 @@
   var fixScanBtn = document.getElementById("fixScanBtn");
   var fixStatusEl = document.getElementById("fixStatus");
   var fixListEl = document.getElementById("fixList");
+  var fixSearchInput = document.getElementById("fixSearchInput");
+  var fixSearchBtn = document.getElementById("fixSearchBtn");
+  var fixSearchHintEl = document.getElementById("fixSearchHint");
+  var fixSearchResultsEl = document.getElementById("fixSearchResults");
   var fixQrMask = document.getElementById("fixQrMask");
   var fixQrImg = document.getElementById("fixQrImg");
   var fixQrState = document.getElementById("fixQrState");
@@ -4239,14 +4376,18 @@
      失败 → 按钮变「重试」可再点 */
   function fixFinish(entry, ok) {
     entry.busy = false;
-    entry.simBtn.disabled = false;
+    if (entry.simBtn) entry.simBtn.disabled = false;
+    if (entry.pickerBtn) entry.pickerBtn.disabled = false;
     if (ok) {
       entry.done = true;
       entry.dlBtn.disabled = true;
-      entry.dlBtn.textContent = "已完成";
+      entry.dlBtn.textContent = entry.doneText || "已完成";
+      /* 直接找回行没有「换近似字体」：成功后绿色状态已写「已安装」，隐藏重复按钮给字体名让位 */
+      if (entry.simBtn === null) entry.dlBtn.style.display = "none";
     } else {
       entry.dlBtn.disabled = false;
-      entry.dlBtn.textContent = "重试";
+      entry.dlBtn.style.display = "";
+      entry.dlBtn.textContent = entry.retryText || "重试";
     }
   }
 
@@ -4725,6 +4866,256 @@
       });
   }
 
+  /* ---------------- 直接按字体名找回（恢复转曲缺原字体入口） ---------------- */
+
+  function fixSetSearchHint(text, isErr) {
+    if (!fixSearchHintEl) return;
+    fixSearchHintEl.textContent = text || "";
+    fixSearchHintEl.classList.toggle("is-err", !!isErr);
+  }
+
+  function fixHitSub(hit) {
+    var sub = "";
+    if (hit.psName) sub += "PS: " + hit.psName;
+    if (hit.size) sub += (sub ? " · " : "") + hit.size;
+    return sub;
+  }
+
+  /* 候选字体下拉：搜索返回多个候选时先收成下拉，选中一个自动收起并直接开始安装，
+     下面只显示选中字体的进度卡片；完成后可再展开换一个候选 */
+  function fixRenderDirectHits(items) {
+    if (!fixSearchResultsEl) return;
+    fixSearchResultsEl.innerHTML = "";
+    var list = (items || []).filter(function (hit) {
+      return hit && hit.id;
+    });
+    if (!list.length) return;
+
+    var pick = document.createElement("div");
+    pick.className = "fix-pick";
+
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "fix-pick-btn";
+    btn.setAttribute("aria-expanded", "false");
+    btn.innerHTML =
+      '<span class="fix-pick-val">选择候选字体（共 ' +
+      list.length +
+      ' 个）</span><span class="fix-pick-caret" aria-hidden="true"></span>';
+
+    var menu = document.createElement("div");
+    menu.className = "fix-pick-menu";
+    menu.hidden = true;
+
+    var activeWrap = document.createElement("div");
+    activeWrap.className = "fix-pick-active";
+
+    function closeMenu() {
+      menu.hidden = true;
+      pick.classList.remove("is-open");
+      btn.setAttribute("aria-expanded", "false");
+    }
+
+    function openMenu() {
+      if (btn.disabled) return;
+      menu.hidden = false;
+      pick.classList.add("is-open");
+      btn.setAttribute("aria-expanded", "true");
+    }
+
+    list.forEach(function (hit) {
+      var sub = fixHitSub(hit);
+      var opt = document.createElement("button");
+      opt.type = "button";
+      opt.className = "fix-pick-opt";
+      opt.innerHTML =
+        '<span class="fix-pick-name">' +
+        esc(hit.name || "未命名字体") +
+        "</span>" +
+        (sub ? '<span class="fix-pick-sub">' + esc(sub) + "</span>" : "");
+      opt.addEventListener("click", function () {
+        if (btn.disabled) return;
+        closeMenu();
+        var label = hit.name || hit.psName || "未命名字体";
+        var valEl = btn.querySelector(".fix-pick-val");
+        if (valEl) valEl.textContent = label;
+        btn.classList.add("has-val");
+        activeWrap.innerHTML = "";
+
+        var row = document.createElement("div");
+        row.className = "fix-row fix-hit-row";
+        row.innerHTML =
+          '<div class="fix-name">' +
+          esc(label) +
+          (sub ? '<div class="fix-sub">' + esc(sub) + "</div>" : "") +
+          "</div>" +
+          '<span class="fix-state">待安装</span>' +
+          '<button class="btn fix-dl" type="button" style="display:none">下载并安装</button>';
+        activeWrap.appendChild(row);
+
+        var entry = {
+          name: label,
+          row: row,
+          stateEl: row.querySelector(".fix-state"),
+          subEl: row.querySelector(".fix-sub") || row.querySelector(".fix-name"),
+          dlBtn: row.querySelector(".fix-dl"),
+          simBtn: null,
+          pickerBtn: btn,
+          busy: false,
+          done: false,
+          doneText: "已安装",
+          retryText: "重试",
+          steps: null,
+          prog: null,
+          curKey: null,
+        };
+        entry.dlBtn.addEventListener("click", function () {
+          if (entry.busy || entry.done) return;
+          fixInstallDirect(entry, hit);
+        });
+        btn.disabled = true;
+        fixInstallDirect(entry, hit);
+      });
+      menu.appendChild(opt);
+    });
+
+    btn.addEventListener("click", function () {
+      if (btn.disabled) return;
+      if (menu.hidden) openMenu();
+      else closeMenu();
+    });
+
+    pick.appendChild(btn);
+    pick.appendChild(menu);
+    pick.appendChild(activeWrap);
+    fixSearchResultsEl.appendChild(pick);
+  }
+
+  function fixDirectSearch() {
+    if (!fixSearchInput || !fixSearchBtn) return;
+    var q = String(fixSearchInput.value || "").trim();
+    if (!q) {
+      fixSetSearchHint("先输入字体名，例如 方正舒体 / LiSu", true);
+      return;
+    }
+    fixSearchBtn.disabled = true;
+    fixSearchBtn.textContent = "搜索中…";
+    fixSetSearchHint("正在字客网搜索「" + q + "」…");
+    if (fixSearchResultsEl) fixSearchResultsEl.innerHTML = "";
+
+    fixJson("/api/fontke/search?q=" + encodeURIComponent(q))
+      .then(function (d) {
+        fixSearchBtn.disabled = false;
+        fixSearchBtn.textContent = "搜索";
+        if (!d || !d.ok) throw new Error((d && d.error) || "搜索失败");
+        var items = (d.items || []).slice();
+        if (!items.length) {
+          fixSetSearchHint("字客网没有搜到「" + q + "」，换个字体名再试。");
+          return;
+        }
+        /* best 排第一，其余保持字客网顺序 */
+        if (d.best && d.best.id) {
+          items = [d.best].concat(
+            items.filter(function (x) {
+              return x && x.id !== d.best.id;
+            })
+          );
+        }
+        items = items.slice(0, 12);
+        fixSetSearchHint(
+          "找到 " + items.length + " 个结果，展开下拉选一个，自动下载安装并显示进度。"
+        );
+        fixRenderDirectHits(items);
+      })
+      .catch(function (e) {
+        fixSearchBtn.disabled = false;
+        fixSearchBtn.textContent = "搜索";
+        fixSetSearchHint((e && e.message) || String(e), true);
+      });
+  }
+
+  function fixInstallDirect(entry, hit) {
+    if (!entry || entry.busy || entry.done) return;
+    entry.busy = true;
+    entry.dlBtn.disabled = true;
+    entry.dlBtn.textContent = "安装中…";
+    fixStepsInit(entry);
+    fixStep(entry, "search", "ok", hit.name + (hit.size ? " · " + hit.size : ""));
+    fixPct(entry, 8, "登录验证…");
+    setRow(entry, "检查登录…", hit.name);
+    fixStep(entry, "login", "active", "检查登录状态…");
+
+    ensureLogin()
+      .then(
+        function () {
+          fixStep(entry, "login", "ok", "已登录");
+          fixPct(entry, 12, "下载字体文件…");
+          setRow(entry, "下载中…", "正在下载并安装");
+          return fixFetchJob(entry, hit);
+        },
+        function (e) {
+          fixStep(entry, "login", "err", (e && e.message) || "登录已取消");
+          throw e;
+        }
+      )
+      .then(function (r) {
+        var faces = (r.record && r.record.faces) || [];
+        var ps = (faces[0] && faces[0].postScriptName) || "";
+        var fam = (faces[0] && faces[0].family) || hit.name || "字体";
+        fixStep(entry, "replace", "skip", "无需回填");
+        fixStep(entry, "done", "ok", fam);
+        fixPct(entry, 100, "安装完成");
+        setRow(entry, "已安装", fam, true);
+        toast("「" + (hit.name || fam) + "」已安装");
+        fixFinish(entry, true);
+
+        if (recFixOrigin && recScan && recChars) {
+          recInstalledHint = { ps: ps, family: fam, name: fam || hit.name || "" };
+          fixSetSearchHint("字体已安装，正在返回「恢复转曲」重新比对…");
+          setTimeout(function () {
+            returnToRecoverAfterInstall(fam);
+          }, 900);
+        } else {
+          fixSetSearchHint("已安装「" + fam + "」，可以继续搜索其它字体。");
+        }
+      })
+      .catch(function (e) {
+        fixFail(entry, e);
+        fixSetSearchHint("这次没装成：" + ((e && e.message) || e), true);
+      });
+  }
+
+  function returnToRecoverAfterInstall(fam) {
+    recFixOrigin = false;
+    switchPane("recover");
+    if (recStatusEl) {
+      recStatus("「" + fam + "」已安装，正在重新比对本机字体…");
+    }
+    try {
+      if (recResultEl && recResultEl.scrollIntoView) {
+        recResultEl.scrollIntoView({ block: "start" });
+      }
+    } catch (e) {}
+    setTimeout(function () {
+      doMatchFont(recScan || { chars: recChars || [] });
+    }, 80);
+  }
+
+  if (fixSearchBtn) fixSearchBtn.addEventListener("click", fixDirectSearch);
+  if (fixSearchInput) {
+    fixSearchInput.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        fixDirectSearch();
+      }
+    });
+    fixSearchInput.addEventListener("input", function () {
+      if (fixSearchHintEl && fixSearchHintEl.classList.contains("is-err")) {
+        fixSetSearchHint("");
+      }
+    });
+  }
+
   fixScanBtn.addEventListener("click", fixScan);
 
   /* ------------------------------------------------------------------ */
@@ -4754,11 +5145,11 @@
     if (s.enabled === false) {
       statsPillEl.textContent = "使用统计已关";
       statsPillEl.classList.add("is-off");
-      statsPillEl.title = "匿名使用统计已关闭 · 单击重新打开 · 长按 5 秒打开看板";
+      statsPillEl.removeAttribute("title");
       return;
     }
     statsPillEl.classList.remove("is-off");
-    statsPillEl.title = "单击看说明/开关 · 长按 5 秒打开统计看板";
+    statsPillEl.removeAttribute("title");
     if (s.hasCache) {
       statsPillEl.textContent =
         "已装 " + fmtStatNum(s.devices) + " 台 · 使用 " + fmtStatNum(s.uses) + " 次";

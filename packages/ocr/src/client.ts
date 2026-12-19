@@ -11,6 +11,7 @@
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 
@@ -361,6 +362,35 @@ export class OcrEngine {
   }
 
   /**
+   * 为在线识字体生成单字裁剪图（data URL）。图像尺寸、反色、补边都在
+   * Python 侧做，调用方只给原图和字符框。
+   */
+  async glyphCrops(
+    pngPath: string,
+    items: Array<{ text: string; box: number[] }>,
+    lines?: Array<{ text: string; box: number[] }>
+  ): Promise<Array<{ text: string; dataUrl: string; w: number; h: number }>> {
+    if (items.length === 0 && (!lines || lines.length === 0)) return [];
+    if (!this.ready) await this.start();
+    if (!this.proc) throw new Error("OCR 进程不可用");
+
+    const id = this.seq++;
+    const raw = await new Promise<any>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        this.failures++;
+        reject(new Error("裁剪字形超时（15s）"));
+      }, 15000);
+      this.pending.set(id, { resolve: (v: any) => resolve(v), reject, timer });
+      this.proc!.stdin.write(
+        JSON.stringify({ id, cmd: "glyphcrops", png: pngPath, items, lines: lines || [] }) + "\n"
+      );
+    });
+    const info = Array.isArray(raw) ? raw[0] : raw;
+    return Array.isArray(info?.glyphs) ? info.glyphs : [];
+  }
+
+  /**
    * 用整行形状比对候选字体，返回与 candidates 同 id 的相似度。
    *
    * `slices` 是逐字/粘连切片：整行在长文本上分辨率不够（19 个字符挤进
@@ -401,6 +431,36 @@ export class OcrEngine {
     });
     const info = Array.isArray(raw) ? raw[0] : raw;
     return info?.scores ?? [];
+  }
+
+  /**
+   * 后台预热本机字体的 ASCII 字形图集。
+   *
+   * 其他设备安装插件后字体集合各不相同，不能在仓库里预置图集：
+   * 每次服务启动后按本机扫描到的 face 列表调一次，独立子进程增量构建
+   * 缺失项（已存在的跳过），不占用常驻 OCR 进程，也不阻塞首次匹配。
+   * 未命中图集的字体在比对时仍会回退 PIL 整行渲染，所以预热失败不影响功能。
+   */
+  warmGlyphAtlas(faces: Array<{ path: string; index?: number }>): void {
+    try {
+      const clean = (faces || [])
+        .filter((f) => f && typeof f.path === "string" && f.path && fs.existsSync(f.path))
+        .map((f) => ({ path: f.path, index: Number(f.index ?? 0) || 0 }));
+      if (!clean.length) return;
+      const py = resolvePython();
+      const worker = resolveWorker();
+      if (!py || !fs.existsSync(worker)) return;
+      const reqFile = path.join(os.tmpdir(), `fontdeck-atlas-${process.pid}-${Date.now()}.json`);
+      fs.writeFileSync(reqFile, JSON.stringify({ faces: clean }), "utf-8");
+      const child = spawn(py, [worker, "--warm-atlas", reqFile], {
+        stdio: "ignore",
+        windowsHide: true,
+        detached: true,
+      });
+      child.unref();
+    } catch {
+      /* 预热是加速项，失败不抛 */
+    }
   }
 
   /**

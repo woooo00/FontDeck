@@ -54,6 +54,18 @@ $winFonts = if ($env:FD_WIN_FONTS) { [IO.Path]::GetFullPath($env:FD_WIN_FONTS) }
 
 $results = New-Object System.Collections.ArrayList
 
+# 任何没被下面 try/catch 接住的异常，也尽量写回 result.json，
+# 这样服务端能报出具体原因，而不是只剩一句「退出码 1：没有输出」。
+trap {
+    try {
+        if ($out) {
+            $msg = "提权脚本异常：" + $_.Exception.Message
+            [IO.File]::WriteAllText($out, (@{ ok = $false; error = $msg; files = @() } | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+        }
+    } catch {}
+    exit 1
+}
+
 function Save-Result {
     $payload = [ordered]@{
         ok    = (@($results | Where-Object { $_.ok }).Count -gt 0)
@@ -155,6 +167,34 @@ exit 0
 export const ELEVATED_SCRIPT_TEXT = ELEVATED_SCRIPT;
 
 /**
+ * 组装最终交给提权 PowerShell 执行的脚本：参数内嵌在脚本开头，
+ * 不依赖子进程继承 FD_* 环境变量。
+ */
+export function buildElevatedScript(opts: {
+  fontPaths: string[];
+  backupDir: string;
+  resultPath: string;
+}): string {
+  const b64 = (s: string) => Buffer.from(String(s), "utf8").toString("base64");
+  const paramLines = [
+    `$env:FD_FONT_PATHS = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(opts.fontPaths.join("\n"))}'))`,
+    `$env:FD_BACKUP_DIR = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(opts.backupDir)}'))`,
+    `$env:FD_RESULT_FILE = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(opts.resultPath)}'))`,
+  ];
+  if (process.env.FD_WIN_FONTS) {
+    paramLines.push(
+      `$env:FD_WIN_FONTS = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(process.env.FD_WIN_FONTS)}'))`
+    );
+  }
+  if (process.env.FD_NO_ACL_FIX) {
+    paramLines.push(
+      `$env:FD_NO_ACL_FIX = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(process.env.FD_NO_ACL_FIX)}'))`
+    );
+  }
+  return paramLines.join("\r\n") + "\r\n" + ELEVATED_SCRIPT;
+}
+
+/**
  * PowerShell 的绝对路径。
  *
  * 不能直接 spawn('powershell.exe')：服务进程的 PATH 里不一定有 System32
@@ -182,11 +222,26 @@ export async function runElevatedUninstall(opts: {
   const scriptPath = path.join(dir, "uninstall.ps1");
   const resultPath = path.join(dir, "result.json");
   /*
+   * UAC 提权启动的子进程不保证继承父进程的自定义环境变量。
+   * 之前把字体路径/备份目录/结果文件路径放在 FD_* 环境变量里传，
+   * 提权后变量变空：脚本跑完 Save-Result 往空路径写结果时抛异常退出 1，
+   * 服务端读不到 result.json，只能报「提权进程没有正常返回（退出码 1）：没有输出」。
+   * 现在参数用 Base64(UTF-8) 直接写进脚本开头（见 buildElevatedScript）。
+   */
+  /*
    * 必须带 BOM。Windows PowerShell 5.1 读无 BOM 的 .ps1 时按系统 ANSI 解码，
    * 脚本里的中文（throw "文件不存在" 之类）会变成乱码，连引号一起崩掉，
    * 报一堆「表达式缺少右 )」这种看不懂的错。
    */
-  fs.writeFileSync(scriptPath, "\uFEFF" + ELEVATED_SCRIPT, "utf-8");
+  fs.writeFileSync(
+    scriptPath,
+    "\uFEFF" + buildElevatedScript({
+      fontPaths: opts.fontPaths,
+      backupDir: opts.backupDir,
+      resultPath,
+    }),
+    "utf-8"
+  );
 
   const timeoutMs = opts.timeoutMs ?? 180000;
 

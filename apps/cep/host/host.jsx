@@ -1327,11 +1327,18 @@ function fdSetSize(tf, size) {
  * 用户要的是「还原成一句可编辑的文字」，所以默认按行合并，
  * 用 tracking 把整行拉回原始行宽。位置以行首字为准，误差不会累积到行外。
  */
-function fdRecoverApply(json) {
+function fdRecoverApply(json, sourceAction) {
     try {
         if (app.documents.length === 0) {
             return '{"ok":false,"error":"没有打开文档"}';
         }
+
+        /* 恢复后原转曲对象怎么处理：keep（默认保留）/ hide（隐藏）/ delete（删除）。
+           必须在清空 selection 之前把原对象引用存下来，否则后面找不到它们。 */
+        var wantSource =
+            sourceAction === "hide" || sourceAction === "delete"
+                ? sourceAction
+                : "keep";
 
         /* 逐行落盘：万一又崩，最后一行就是崩溃点（AI 不会留任何堆栈）。
            用追加而不是清空 —— 横排恢复后用户常紧接着测竖排，清空会把横排的
@@ -1356,6 +1363,25 @@ function fdRecoverApply(json) {
         fdApplyTrace("orientation=" + (vertical ? "v" : "h"));
 
         var doc = app.activeDocument;
+        /* 只收集选中的转曲对象；真实文本框（选区里混着的）永远不隐藏/删除 */
+        var sourceItems = [];
+        if (wantSource !== "keep") {
+            try {
+                var sel0 = doc.selection;
+                for (var si0 = 0; si0 < sel0.length; si0++) {
+                    var picked0 = sel0[si0];
+                    if (!picked0) continue;
+                    try {
+                        if (picked0.typename === "TextFrame") continue;
+                    } catch (eTp0) {}
+                    sourceItems.push(picked0);
+                }
+            } catch (eSel0) {}
+        }
+        fdApplyTrace(
+            "sourceAction=" + wantSource + " selectedOutlines=" + sourceItems.length
+        );
+
         var layer = doc.layers.add();
         layer.name = "FontDeck · 可编辑文本";
         /*
@@ -1721,9 +1747,25 @@ function fdRecoverApply(json) {
                  * 大太多。旧写法用 medW/0.75 当上限，整行模式下 medW 就是
                  * 整行宽（两百多 pt），等于没有约束 —— 一旦行宽取错或字体差
                  * 得远，宽度闭环会把字号拉飞（实测 7.9pt 的稿子算出 15.99pt）。
-                 * 西文墨迹高约等于字号（Arial 实测 0.92），放宽到 1.4 倍。
+                 * 西文墨迹高约等于字号（Arial 实测 0.92），通用上限先放宽到
+                 * 1.4 倍；但隶书这类「字面率低」的中文字体墨迹高只有约
+                 * 0.63 倍字号，通用上限 1.4 会把它从正确字号 12pt 硬压到
+                 * 10.85pt（实测行宽 83.3pt 只恢复出 76pt，用户报字号/字距不对）。
+                 * 服务端已按字体算过 inkHeight（墨迹高/字号），有值时按它
+                 * 算字体专属上限，和通用上限取较宽者，避免误伤低字面率字体。
                  */
                 var maxSize = medH > 0 ? medH * 1.4 : curSize * 1.3;
+                var fontInk = fdFinite(first.inkHeight) ? first.inkHeight : 0;
+                if (medH > 0 && fontInk >= 0.45 && fontInk <= 1.2) {
+                    var inkMax = (medH / fontInk) * 1.15;
+                    if (inkMax > maxSize) {
+                        maxSize = inkMax;
+                        fdApplyTrace(
+                            "row " + r + " fontInk=" + fontInk +
+                            " inkMax=" + Math.round(inkMax * 100) / 100
+                        );
+                    }
+                }
                 if (maxSize > 0 && curSize > maxSize) {
                     curSize = fdSetSize(tf, maxSize) || curSize;
                 }
@@ -1909,6 +1951,39 @@ function fdRecoverApply(json) {
             try { layer.remove(); } catch (eRmLayer) {}
         }
 
+        /*
+         * ---------- 3. 按选项处理原转曲对象 ----------
+         * 只有全部行都恢复成功（created === rows.length）才隐藏/删除原对象：
+         * 部分失败时保留原稿，避免用户既没拿到完整文字、又把原稿弄丢。
+         * 隐藏只是 hidden = true，可在图层面板里手动显示找回；删除不可逆。
+         */
+        var sourceAffected = 0;
+        var sourceSkipped = "";
+        if (wantSource !== "keep" && sourceItems.length > 0) {
+            if (created > 0 && created === rows.length) {
+                for (var sa = 0; sa < sourceItems.length; sa++) {
+                    try {
+                        if (wantSource === "delete") {
+                            sourceItems[sa].remove();
+                        } else {
+                            sourceItems[sa].hidden = true;
+                        }
+                        sourceAffected++;
+                    } catch (eSrc) {
+                        errors.push("原转曲处理失败:" + eSrc.message);
+                        fdApplyTrace("source item fail " + eSrc.message);
+                    }
+                }
+            } else if (created > 0) {
+                sourceSkipped = "partial";
+            }
+        }
+        fdApplyTrace(
+            "source done action=" + wantSource +
+            " affected=" + sourceAffected +
+            " skipped=" + sourceSkipped
+        );
+
         fdApplyTrace("done created=" + created + " errors=" + errors.length);
         return (
             '{"ok":true' +
@@ -1916,6 +1991,9 @@ function fdRecoverApply(json) {
             ',"rows":' + rows.length +
             ',"layer":"' + fdJsonEscape(layerName) + '"' +
             ',"font":"' + fdJsonEscape(appliedFont) + '"' +
+            ',"sourceAction":"' + fdJsonEscape(wantSource) + '"' +
+            ',"sourceAffected":' + sourceAffected +
+            ',"sourceSkipped":"' + fdJsonEscape(sourceSkipped) + '"' +
             ',"calib":' + (lastCalib
                 ? '{"size":' + lastCalib.size +
                   ',"tracking":' + lastCalib.tracking +

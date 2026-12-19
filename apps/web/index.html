@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FontDeck · 字体库</title>
-<link rel="stylesheet" href="style.css?v=87">
+<link rel="stylesheet" href="style.css?v=97">
 </head>
 <body>
 
@@ -14,7 +14,7 @@
     <span class="name">FontDeck</span>
     <span class="app-ver" id="appVer" hidden></span>
     <button class="upd-pill" id="updPill" type="button" hidden>有更新</button>
-    <button class="stats-pill" id="statsPill" type="button" hidden title="匿名使用统计"></button>
+    <button class="stats-pill" id="statsPill" type="button" hidden></button>
   </div>
   <div class="search-row">
     <input id="search" type="search" placeholder="搜索字体名、文件名、PostScript 名…" autocomplete="off" spellcheck="false">
@@ -80,7 +80,7 @@
   <div class="rec">
     <div class="rec-intro">
       <p>在 Illustrator 里选中<strong>已经转曲的文字</strong>，然后点下面的按钮。</p>
-      <p class="rec-hint">识别只在这台电脑上跑，图片不会上传。</p>
+      <p class="rec-hint">本机识别与字库比对都在本机完成；恢复时还会自动把最多 4 个代表字的裁剪图发给识字体网（likefont.com）在线比对，不发布到识字体社区。</p>
     </div>
 
     <!-- 排列方向：决定分带轴向、OCR 旋转方向、以及恢复出来的文本框方向 -->
@@ -135,6 +135,20 @@
       <p class="rec-hint">「去下载」从字客网找回并装回；「换近似字体」用本机已装字体替上。需要登录字客网时会弹微信扫码，登录后自动继续。</p>
     </div>
     <div class="fix-disclaim">字体来自字客网，仅供个人学习、试用，请勿商用；商用请购买正版授权。</div>
+    <div class="fix-direct">
+      <div class="fix-direct-head">
+        <span class="fix-direct-title">知道字体名？直接找回</span>
+        <span class="fix-direct-note">恢复转曲缺原字体时，搜名字装回来</span>
+      </div>
+      <div class="fix-search-row">
+        <input id="fixSearchInput" class="fix-search-input" placeholder="输入字体名，例如 方正舒体 / LiSu"
+               autocomplete="off" spellcheck="false">
+        <button id="fixSearchBtn" class="btn primary" type="button">搜索</button>
+      </div>
+      <div id="fixSearchHint" class="rec-hint fix-search-hint"></div>
+      <div id="fixSearchResults" class="fix-list"></div>
+    </div>
+    <div class="fix-or"><span>或扫描当前文档</span></div>
     <button id="fixScanBtn" class="btn primary wide">扫描缺失字体</button>
     <div id="fixStatus" class="rec-status"></div>
     <div id="fixList" class="fix-list"></div>
@@ -222,7 +236,7 @@
   </div>
 </div>
 
-<script src="app.js?v=89"></script>
+<script src="app.js?v=99"></script>
 <script src="update.js?v=6"></script>
 
 

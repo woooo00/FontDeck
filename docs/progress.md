@@ -2715,3 +2715,107 @@ apply-trace 里新增 `lift / dy / resid / fixed / boxH/size`：
     `node <sandbox node> fontdeck\stats\node_modules\wrangler\bin\wrangler.js pages deploy fontdeck\website --project-name fontdeck-site --branch main --commit-dirty=true`
   - 已用无头 Edge / CDP 做 1600px 与 390px 全页截图验收，修复了移动端 deep-row 溢出和 FAQ 长路径溢出；线上四页均 200。
   - `website/` 与 `assets/site-proposals/` 尚未 commit/push 到 GitHub（按约定等用户明确通知）。
+
+
+### 恢复转曲评测基线 v4：破折号恢复 + NCC 对齐（2026-12-19）
+
+- `packages/ocr/worker.py` 新增 `restore_dash_symbols(gray,text)`：检测孤立细长横条（宽 ≥ 0.72×行高、高 ≤ 0.25×行高、宽高比 ≥ 3.5、左右间隙明显），映射回 OCR 文本最近的空格/短横线，修复英文 em dash 被吞/降级为 `-`；已有足够 `—` 时跳过。
+- 根因修复 `_padded_ncc`：旧版等高不拉伸，长行字宽差 2% 累计 30px 漂移，把真身 NCC 压低（C04 0.43、C21 0.35），误判候选反超；改为候选横向缩放到源行同宽再比，整体字宽交给 widthFit/geoFit。修完后 C01/C04/C21 回到 Top1。
+- 评测样本校正：C20 原用 SourceHanSansCN-Bold 缺 `×` 字形（图片里两个乘号位置是空白），改用本机含 `×` 的 SimHei；OCR 正确识别 `60×40×30`。
+- v4 结果：字体 Top1 19/22、Top3 21/22、文本完全正确 22/22、去空格编辑距离 0、空格 98/98。遗留 C03/C22 微软雅黑 UI 变体、C19 SegoeUI/LeeLawadee 度量克隆。
+- 产物：`data/recovery-bench/bench-results-v4.json`、`results.md`。
+
+
+### 恢复转曲 v4 真实稿回归与跨设备预热实测（2026-12-19）
+
+- 用仓库最新服务代码（47615）在 Illustrator 2025 面板重跑 5 例真实转曲稿：CASE3 空格全部恢复、CASE4 破折号恢复并端到端恢复为可编辑文字（HarmonyOS Sans Bold 22.24pt，X 164.179 vs 164.148，宽 142.455 vs 142.423，撤销未保存）、CASE5 空格恢复；CASE2 Lato Bold→Myriad Pro 仍误判，CASE3 微软雅黑 UI 变体警告仍在。
+- 空缓存目录启动服务：810 face / 328 家族，后台自动预热约 29 秒完成 804 个 .npz；空缓存下 `render_line_cached` 正确回退 PIL 渲染且不写缓存文件。
+
+### 恢复转曲：「原转曲对象」保留 / 隐藏 / 删除选项（2026-12-19）
+
+- 面板恢复结果区新增下拉框 `恢复后原转曲`（默认「保留」，可选「隐藏」「删除」），状态记忆在本次会话。
+- `app.js`：`doRecoverApply` 读取选项并调用 `fdRecoverApply(itemsJson, sourceAction)`；成功后提示实际处理的转曲对象数量；部分行失败时提示原转曲已保留。
+- `host.jsx`：`fdRecoverApply(json, sourceAction)` 在清空选区前捕获选中的非文本对象，只对转曲对象处理；仅在所有行恢复成功（`created > 0 && created === rows.length`）时执行隐藏（`hidden = true`）或删除（`remove()`）；部分失败保留原稿并返回 `sourceSkipped:"partial"`；`keep` 保持旧行为完全不动原稿。返回补充 `sourceAction` / `sourceAffected` / `sourceSkipped`。
+- 样式：`style.css` 增加 `.rec-source-row/.rec-source-label/.rec-source-select`；`index.html` 资源版本升到 `style.css?v=88`、`app.js?v=90`。
+- 已同步 `host.jsx` 到已安装扩展目录并校验 SHA256 一致（需完全重启 Illustrator 加载新宿主脚本）。
+- 验证：Node mock 测试 6 组全过；真实 Illustrator 临时文档测试 keep/hide/delete/partial/default 均符合预期（测后不保存关闭）。
+
+### 恢复转曲面板排版优化（2026-12-19）
+
+- 低置信提醒从独立黄色提示块并入「整行/整列识别结果」标题行（`rec-line-head` + 琥珀色 `rec-line-warn`），去掉重复的「置信度」文案和单独卡片。
+- 移除「推荐不准？输入字体名手动指定」手动字体输入行及对应搜索/选择逻辑；字体只从推荐下拉选择（下拉项仍带 `data-alt/data-family/data-full`）。
+- 排版整理：分段工具条改成浅玻璃条并包裹 2/3 段按钮；字体下拉/粘贴行/原转曲选择统一 34px/30px 控件高度；「恢复后原转曲」下拉与主次操作按钮收进 `rec-apply-card`，主按钮加宽；缩短粘贴占位文案避免截断。
+- 版本更新：`style.css?v=89`、`app.js?v=91`；用 310px 宽视口渲染截图核对，各控件无截断、无重叠。
+
+### 修复 FD-20261219-162304：隶书低字面率字体被高度上限压小（2026-12-19）
+
+- 现象：7 字「滚滚长江东逝水」识别/字体均正确（LiSu 隶书），恢复字号 10.85pt、行宽 76 → 83.3pt（短 9%），用户报「字号或字距不对」。
+- 根因：`host.jsx` 行高保险 `maxSize = medH * 1.4` 按西文字面率估算；隶书 inkHeight 仅 0.635（字号/墨迹高约 1/0.635=1.575），宽度闭环本应得到约 11.9pt，却被 10.85pt 硬截断；整行模式只有 1 个 item、`gaps = n-1 = 0`，tracking 也不会补宽。
+- 修复：`fdRecoverApply` 读取 item 带入的 `inkHeight`（墨迹高/字号），在 0.45~1.2 合理区间内计算字体专属上限 `medH / inkHeight * 1.15`，与通用 `medH * 1.4` 取较宽者；低字面率字体不再被误压，普通字体沿用旧上限。
+- 服务端诊断：`buildReportText` 字号自检优先按所选候选字体的 `inkHeight` 给正常区间（±10%），低字面率字体不再误报「西文正常 0.87~1.35」；宽度未收敛阈值从 10% 收紧到 5%。
+- 验证：已同步 `host.jsx` 到已安装扩展；真实 Illustrator 临时文档复现该样本，修复后字号 11.9pt、行宽 83.3 → 83.3pt（实际 bounds 83.31），无错误；Node 模拟回归全过，`npm run typecheck` 通过。
+
+### 顶栏统计说明气泡移除 + 页签名称间距统一（2026-12-19）
+
+- 移除顶栏「已装 N 台 · 使用 M 次」统计胶囊的 hover 说明气泡：`app.js` 不再设置 `statsPillEl.title`（开启/关闭两态都移除 title 属性），`index.html` 去掉静态 `title="匿名使用统计"`。
+- 页签 `.tabs` 改为 `justify-content: space-between`、`.tab` 按文字实际宽度两端均分（`flex:0 0 auto; padding:9px 4px 8px`），解决「字体库（328 个）」因带计数导致与「恢复转曲」「字体找回」间距不一致；实测 354px 面板三处名称间隙均为 59.8px，左右边距 22px 对称。
+- 版本更新：`style.css?v=90`、`app.js?v=92`；无头 Edge 354px/DPR1.75 截图与几何实测通过。
+
+- 修正：页签改为固定在左侧排列（`justify-content: flex-start; gap: 2px`，`.tab` 不伸缩），不再随面板拉宽分散；通过 `.tab .count { margin-right: -6px }` 抵消全角右括号留白，实测两处名称视觉间隙均为 50px。`style.css?v=91`。
+
+### 恢复转曲缺字体闭环：缺字体入口 + 字体找回直接搜索 + 装完自动重匹配（2026-12-19）
+
+- 恢复转曲：字体下拉下方新增「本机没有原字体？去字体找回」入口，点击携带当前推荐字体名跳到「字体找回」，并带入恢复上下文（装好后自动跳回「恢复转曲」并重新比对）。
+- 字体找回：新增「知道字体名？直接找回」搜索框（支持回车），直接调字客网搜索并列出候选，逐个「下载并安装」，复用现有微信扫码登录、异步下载/解压/安装步骤条与进度；不触发文档回填。
+- 闭环：从恢复页跳来安装成功后，自动切回恢复页重新调 `/api/recover/match`（服务端 `invalidateIndex` 后重扫字库）；若新装字体出现在推荐前 12 名则自动选中并提示确认恢复，否则提示去字体库确认或重新识别。
+- 恢复失败提示补充：字体不可用/被替换时提示可重启 Illustrator、换字体或点「去字体找回」；用户手动切页签会清除自动返回标记。
+- 版本更新：`style.css?v=92`、`app.js?v=93`；无头 Edge 实测直接搜索（字客网真实返回 10 条）、模拟安装步骤条完成、以及「恢复扫描→缺字体跳转→安装→自动返回重匹配并选中新字体」全链路通过，无 JS 异常。
+
+### 修复卸载系统字体报「提权进程没有正常返回（退出码 1）：没有输出」（2026-12-19）
+
+- 根因：提权执行器用环境变量（`FD_FONT_PATHS / FD_BACKUP_DIR / FD_RESULT_FILE`）向 UAC 提权后的 PowerShell 子进程传参；提权子进程拿不到这些自定义变量，脚本执行完写结果文件时路径为空抛异常，退出码 1 且无输出，`result.json` 不存在，服务端只能报通用错误。
+- 修复：`elevate.ts` 新增 `buildElevatedScript()`，把字体路径、备份目录、结果文件路径等用 Base64(UTF-8) 直接内嵌到提权脚本开头，不再依赖环境变量继承；脚本新增 `trap` 兜底，任何未捕获异常也写回 `result.json`，后续失败可显示具体原因。`runElevatedUninstall` 改用该函数生成脚本。
+- 验证：用不继承任何 `FD_*` 变量的子进程运行内嵌参数脚本，含中文空格路径的临时字体正常备份并删除，退出码 0、`result.json` 完整；`npm run typecheck` 通过；已重启本地 47615 服务加载新代码。
+
+### 在线识字体后台自动尝试版（识字体网免费网页版，2026-12-19）
+
+- 背景：本机字库没有原字体时，本机字形比对只能给出「最像的本机字体」。用户选择识字体网免费方案并要求后台自动执行。
+- 实现：新增 `apps/service/src/likefont.ts` 与 `POST /api/recover/likefont`。不启动浏览器、不需要登录：服务端直接过首页反爬 Cookie → `POST /upload/identify/` 上传渲染图取 `sign` 和记录 id → `POST /community/<id>/identify/` 绑定会话 → 以「手动拼字」模式提交最多 4 个互不重复的单字裁剪图（`graphs[image/text/key/merge]`）→ 解析候选字体返回前 12 名。上传时 `community=0`，不发布到识字体社区。
+- 裁剪：`packages/ocr/worker.py` 新增 `glyph_crops()` 与 `glyphcrops` 命令，按 OCR 单字框裁出白底黑字、限制最大边约 110px 的 PNG data URL；Python 客户端 `glyphCrops()` 封装。
+- 面板：恢复转曲字体比对完成后在「本机没有原字体？去字体找回」下方自动后台发起在线识别（不挡本机候选展示），显示「在线识字体：N 个候选」，每个名字可点击携带字体名跳到字体找回直接搜索；接口不支持/失败/无结果时显示提示并保留原有手动入口。新一次识别会丢弃旧的在线结果；顶部隐私提示改为说明在线比对会发送渲染图和最多 4 个代表字到 likefont.com，不发布社区。
+- 实测：服务端接口用诊断图 `geom-1797668537579.png` 沿「滚、长、江、东」4 字约 8.8 秒返回 11 个候选（含华文报隶、青鸟华光隶书、隶书 Regular 等）；无头 Edge 354px/DPR1.75 模拟恢复了完整流程，在线候选自动出现、点击可带入字体找回，无 JS 异常。`npm run typecheck`、`node --check app.js`、`py_compile worker.py` 通过；服务已重启加载新代码。
+
+- 修复（2026-12-19）：用户恢复 ILLUSTRATOR 时提示「识字体网没有接收图片」。根因：识字体网限制上传图宽高 30~3000px、长宽比不超 32 倍，该渲染图 4944×576 上传接口直接返回 422。改为上传第一张代表字裁剪图（约 118×126，天然合规），不再上传整张渲染图；同时只把最多 4 个代表字的裁剪图发给识字体网，隐私提示同步改为「最多 4 个代表字的裁剪图」。识别页 POST 增加偶发 403/302 的同会话重试。实测 ILLUSTRATOR 图约 7 秒返回 12 个候选（Copperplate Gothic 系列等），`npm run typecheck` 通过，服务已重启；`style.css?v=95`、`app.js?v=96`。
+
+### 修复字体找回直接安装完成后的进度卡片横向溢出（2026-12-19）
+
+- 现象：用户搜索 `Copperplate Gothic Bold` 点击「下载并安装」成功后，补齐步骤卡片右侧百分比和步骤明细被裁切/溢出到面板右边界外，顶行同时显示绿色「已安装」和灰色禁用「已安装」按钮。
+- 根因：`.fix-row` 与 `.fix-prog` 缺少宽度上限约束，长字体名/长步骤明细在真实 CEP 面板里把弹性行撑宽；直接找回行成功后按钮文字又与状态重复，占用横向空间。
+- 修复：`style.css` 给 `.fix-direct / .fix-list / .fix-row / .fix-prog / .fix-bar-meta / .fix-steps / .fix-step` 补齐 `width:100%; min-width:0; max-width:100%`，`.fix-row .fix-name`、`.fix-bar-meta .fix-cur`、`.fix-step-detail` 改为 `flex:1 1 0; width:0` 并保持省略号，`.fix-prog` 增加 `overflow:hidden`，提示文案加 `overflow-wrap:anywhere`；`app.js` 的 `fixFinish` 在直接找回行成功后隐藏重复的灰色按钮，仅保留绿色「已安装」状态。
+- 验证：无头 Edge 在 398px / 320px 宽度复现长字体名 + 7 步完成态，`.fix-row` 的 `scrollWidth` 与 `clientWidth` 一致、步骤条右边界回到卡片内，长文本正常省略；`node --check app.js` 通过。版本更新：`style.css?v=96`、`app.js?v=97`。
+
+### 字体找回直接搜索候选改为下拉选择（2026-12-19）
+
+- 需求：字客网直接搜索返回 12 条候选时卡片列表太长；改成下拉形式，点选一个后自动收起，下面只显示所选字体这一条安装进度。
+- 实现：`fixRenderDirectHits` 改为渲染 `.fix-pick` 自定义下拉（触发按钮显示「选择候选字体（共 N 个）」/已选字体名，菜单最大高度 236px 可滚动，选项展示字体名 + PS/大小）；点选候选项后菜单收起、按钮显示所选字体名并暂时禁用，立即调用 `fixInstallDirect` 在 `.fix-pick-active` 中显示单条字体行与补齐进度条；安装失败时恢复「重试」按钮，完成或失败后重新启用下拉可换选另一个候选。`fixFinish` 增加恢复 `entry.pickerBtn.disabled`。
+- 样式：`style.css` 新增 `.fix-pick / .fix-pick-btn / .fix-pick-val / .fix-pick-caret / .fix-pick-menu / .fix-pick-opt / .fix-pick-name / .fix-pick-sub / .fix-pick-active`；菜单绝对定位悬浮、不撑开卡片，长字体名省略号。
+- 验证：无头 Edge 398px 模拟 12 条候选，实测下拉展开 12 项、选中第一项后 `menuHidden=true`、仅剩 1 条 `.fix-hit-row`、进度卡片在卡片宽度内无横向溢出；`node --check app.js` 通过。版本更新：`style.css?v=97`、`app.js?v=98`。
+
+### 修复在线识字体结果偏差大（2026-12-19）
+
+- 现象：用户恢复 `Illustrator`（粗斜体英文）时，在线识字体返回 F37 Beckett / Intro Cond / Salma Alfasans 等明显无关字体。
+- 根因：① 英文整行 OCR 的逐字单元会把相邻字母粘连/错分（前三个竖笔识别成「11」、`tr` 合成一个单元、`o` 标成 `0`），`/api/recover/likefont` 只拿到这些坏框，选中 s/a/t 且把 o 的字图标成 0；② `worker.py` 的 `glyph_crops` 把每个字单独缩放到最长边 110px，破坏了字母间相对字高（t 本应比 u 高约 1.2 倍却被缩成一样高），识字体网页手动拼字实际要求同一行所有字共用同一缩放比例；③ 旧裁剪按整字平均亮度反色（粗体字面墨迹占比超 50% 会被误反色），并按框外扩 10% 带进相邻字母残片。
+- 修复：
+  - 前端 `runLikeFont(chars, lines)` 把当前行文本与行框 `payload.lines` 一起发给 `/api/recover/likefont`；`app.js?v=99`。
+  - 服务端路由新增解析 `lines`（text + box），传给 `OcrEngine.glyphCrops(png, items, lines)`；即使没有合格 OCR 单字，只要有待行文本也会继续裁剪。
+  - `packages/ocr/worker.py` 新增 `_likefont_line_candidates()`：对拉丁行按行框做连通域切字（过滤 i 点等细小部件），仅当连通域数与去空白文本字数相等时采用，得到精确单字框和文本；重写 `glyph_crops`：不再向外扩边、按四边中位亮度判断底色、裁掉框内多余留白，所有选中字共用同一缩放比例（中位字高对齐到约 116px），居中放到同宽白底画布（近似识字体网页手动拼字图），优先挑选非混淆（跳过 I/l/1/O/0/o）且墨迹面积最大的最多 4 个字。
+- 验证：同一个诊断样本 PNG + 行文本「lllustrator」+ 行框重新调用接口，选中字变为 u、s、t、a，LikeFont 返回 Libra Sans Modern Bold Italic / Arimo Bold Italic / Ascender Sans Bold Italic / AscenderSans / Liberation Sans Bold Italic / Arial Bold Italic 等与本地比对一致的粗斜体无衬线候选（此前后台返回 F37 Beckett、Intro Cond 等）；`node --check app.js`、`py_compile worker.py`、`npm run typecheck` 通过，服务已重启（当前 PID 26604）。前端静态版本 `style.css?v=97`、`app.js?v=99`；应用版本仍 1.2.0。
+
+## 发版 1.2.1（2026-12-19）
+
+- 版本号：`package.json` 1.2.0 → **1.2.1**；`apps/cep/CSXS/manifest.xml` 三处同步 1.2.1 / 1.2.1.0。`CHANGELOG.md` 1.2.1 去掉「（待发版）」并写日期，`build/release-notes.md` 从 CHANGELOG 1.2.1 段生成。
+- 安装器美化：`tools/installer/FontDeckSetup.cs` 改为浅色 Bento 风格 WinForms 界面——顶栏图标 + 标题 + Win 10/11 小徽标，圆角主卡片、靛紫渐变圆角进度条、百分比、圆角日志区和药丸主按钮；启用进程 DPI 感知并按系统 DPI 手动缩放控件，窗口与文字在 175% 缩放下保持清晰；编译时用 `/win32icon` 嵌入 `assets/icon/FontDeck.ico`（同步更新 `tools/installer/build.cmd` 并转成 CRLF）。
+- 体验：安装成功状态文字变绿、失败变红；按钮禁用/悬停配色更柔和。退出安装流程与日志保存路径未变。
+- 打包：复用 1.2.0 stage 的 runtime 与 node_modules，`python scripts/build-release.py --reuse-runtime --skip-npm` → `FontDeck-1.2.1.zip`（150.38 MB）、`FontDeck-1.2.1-update.zip`（17.35 MB）；安装器 `build/dist/FontDeck-Setup.exe`（124928 字节，约 122 KB）。抽查 VERSION/package.json/manifest 均为 1.2.1，`likefont.ts` / 新 host.jsx / `app.js?v=99` 在包内。
+- 官网：首页只突出新增「字体在线找回」（首屏提示、字体找回卡片、详细功能列表与隐私说明），版本号静态回退改 v1.2.1；版本更新详情页新增 1.2.1 完整条目（1.2.0 去掉「最新」）；下载页同步 1.2.1 文件名/日期和安装器大小，功能页同步版本号、在线识字体说明与隐私措辞。
+- 发布：GitHub Release v1.2.1（3 个资产：完整包 / 增量包 / 新版安装器）；代码与官网源码推送 main；官网部署到 Cloudflare Pages `fontdeck-site`。

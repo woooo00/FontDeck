@@ -61,6 +61,7 @@ import {
   searchFonts,
   searchVariants,
 } from "./fontke.js";
+import { identifyByLikeFont } from "./likefont.js";
 import {
   getStatsSettings,
   initStats,
@@ -240,7 +241,8 @@ function buildReportText(id: string, body: any): string {
       const aw = Number(apply.calib.actualW || 0);
       if (tw > 0 && aw > 0) {
         const dev = ((aw - tw) / tw) * 100;
-        if (Math.abs(dev) > 10) {
+        /* 5% 就能肉眼看出偏小/偏挤了；旧阈值 10% 会漏掉 9% 的偏差 */
+        if (Math.abs(dev) > 5) {
           push(
             `  ⚠ 宽度闭环未收敛：实际比目标${dev < 0 ? "短" : "长"} ${Math.abs(dev).toFixed(1)}%（字号被高度上限卡住，文字会明显偏小/偏挤）`
           );
@@ -254,14 +256,50 @@ function buildReportText(id: string, body: any): string {
        *
        * 阈值取 0.87 而不是 0.9：实测 FD-20261117-142243 算出 0.895，只是贴着
        * 下界就被报成「已偏离」，反而误导人去查字号。
+       *
+       * 但 0.87~1.35 只适合字面率正常的西文；隶书这类低字面率字体
+       * （inkHeight≈0.635）的字号/墨迹高天然接近 1.57，拿西文区间会误报
+       * 「字体选错」。所以优先用所选字体的 inkHeight 反推它的正常区间。
        */
       const ink = ls[0]?.doc?.h;
       if (ink > 0 && apply.calib.size > 0) {
         const ratio = apply.calib.size / ink;
-        push(
-          `  字号自检：墨迹高 ${Number(ink).toFixed(2)}pt，字号/墨迹高 ${ratio.toFixed(2)}` +
-            `（西文正常 0.87~1.35${ratio < 0.87 || ratio > 1.35 ? "，已偏离，多半是字体选错连带" : "，正常"}）`
-        );
+        const chosenName = String(
+          ui.requestedFont || ui.fontName || apply.font || ""
+        ).trim();
+        let chosenInk = 0;
+        const cands = Array.isArray(font.candidates) ? font.candidates : [];
+        if (chosenName) {
+          for (const c of cands) {
+            if (!c) continue;
+            const names = [
+              c.postScriptName,
+              c.family,
+              c.familyZh,
+              `${c.familyZh || c.family || ""} ${c.subfamily || ""}`.trim(),
+            ];
+            if (names.indexOf(chosenName) >= 0) {
+              chosenInk = Number(c.inkHeight || 0);
+              break;
+            }
+          }
+        }
+        if (chosenInk > 0.05) {
+          const expected = 1 / chosenInk;
+          const lo = expected * 0.9;
+          const hi = expected * 1.1;
+          const bad = ratio < lo || ratio > hi;
+          push(
+            `  字号自检：墨迹高 ${Number(ink).toFixed(2)}pt，字号/墨迹高 ${ratio.toFixed(2)}` +
+              `（${chosenName} 墨迹率 ${chosenInk}，正常 ${lo.toFixed(2)}~${hi.toFixed(2)}${bad ? "，已偏离，多半是字体选错连带" : "，正常"}）`
+          );
+        } else {
+          const bad = ratio < 0.87 || ratio > 1.35;
+          push(
+            `  字号自检：墨迹高 ${Number(ink).toFixed(2)}pt，字号/墨迹高 ${ratio.toFixed(2)}` +
+              `（西文正常 0.87~1.35${bad ? "，已偏离，多半是字体选错连带" : "，正常"}）`
+          );
+        }
       }
     }
     if (apply.errors?.length) push(`错误：${apply.errors.join("；")}`);
@@ -2470,6 +2508,91 @@ async function handlePost(
       return;
     }
 
+    /*
+     * 转曲恢复：识字体网（LikeFont）在线兜底识别。
+     *
+     * 本机字库没有原字体时，字形比对只能给「最像的本机字体」；这里把
+     * 最多 4 个互不重复的单字裁剪图交给识字体网页版的「手动拼字」接口，
+     * 用全量字库反查真正字体名。纯服务端 HTTP，不启动浏览器、不需要登录；
+     * 上传时不勾选社区发布。失败由前端降级为手动「去字体找回」。
+     */
+    if (url.pathname === "/api/recover/likefont") {
+      const raw = await readBody(req, 1024 * 1024);
+      const body = JSON.parse(raw.toString("utf-8") || "{}");
+      const png = String(body.png ?? "");
+      if (!png || !isSafeRecoverPath(png)) {
+        json(res, { ok: false, error: "缺少图片或图片路径不安全", reason: "bad-png" }, 400);
+        return;
+      }
+      const chars = Array.isArray(body.chars) ? body.chars : [];
+      const lines = (Array.isArray(body.lines) ? body.lines : [])
+        .map((l: any) => ({
+          text: String(l?.text ?? ""),
+          box: Array.isArray(l?.box) ? l.box.slice(0, 4).map((v: any) => Number(v) || 0) : [],
+        }))
+        .filter((l: any) => l.text && l.box.length >= 4);
+      const picked: Array<{ text: string; box: number[] }> = [];
+      const used = new Set<string>();
+      for (const c of chars) {
+        const ch = String(c?.ch ?? "").trim();
+        if (!ch || Array.from(ch).length !== 1) continue;
+        if (!/^[\p{L}\p{N}]$/u.test(ch)) continue;
+        const bx = Array.isArray(c?.box) ? c.box : null;
+        if (!bx || bx.length < 4) continue;
+        const box = bx.slice(0, 4).map((v: any) => Number(v) || 0);
+        const bw = Math.abs(box[2] - box[0]);
+        const bh = Math.abs(box[3] - box[1]);
+        if (bh <= 0 || bw / bh < 0.32) continue;
+        if (Number(c?.score ?? 0) < 0.25) continue;
+        if (used.has(ch)) continue;
+        used.add(ch);
+        picked.push({ text: ch, box });
+        if (picked.length >= 4) break;
+      }
+      if (!picked.length && !lines.length) {
+        json(
+          res,
+          {
+            ok: false,
+            reason: "no-glyphs",
+            error: "这批字没有可单独提交的单字切片，请去字体找回手动搜字体名",
+          },
+          422
+        );
+        return;
+      }
+      try {
+        const t0 = Date.now();
+        const glyphs = await getOcrEngine().glyphCrops(png, picked, lines);
+        if (!glyphs.length) {
+          json(
+            res,
+            {
+              ok: false,
+              reason: "no-glyphs",
+              error: "单字裁剪失败，请去字体找回手动搜字体名",
+            },
+            422
+          );
+          return;
+        }
+        const out = await identifyByLikeFont({ pngPath: png, glyphs });
+        json(res, { ...out, ms: Date.now() - t0 });
+      } catch (e: any) {
+        console.warn("[likefont]", e?.code || "", e?.message || e);
+        json(
+          res,
+          {
+            ok: false,
+            reason: e?.code || "likefont-failed",
+            error: e?.message || "在线识字体失败，请去字体找回手动搜字体名",
+          },
+          502
+        );
+      }
+      return;
+    }
+
     if (url.pathname === "/api/recover/match") {
       const raw = await readBody(req, 8 * 1024 * 1024);
       const body = JSON.parse(raw.toString("utf-8") || "{}");
@@ -3859,6 +3982,18 @@ function listen(port: number, attempt = 0): void {
     /* Origin 校验要跟实际端口对齐（测试时会用别的端口起实例） */
     activePort = port;
     const idx = loadIndex();
+
+    /* 后台预热本机字体的 ASCII 字形图集（恢复转曲字体比对加速）。
+     * 不写死任何路径/字体：按本机扫描到的 face 列表增量构建，换设备后
+     * 第一次启动在后台生成该设备自己的缓存；已装字体不变时二次启动全部跳过。
+     */
+    try {
+      getOcrEngine().warmGlyphAtlas(
+        idx.faces
+          .filter((f: any) => f && f.postScriptName && f.filePath && f.health !== "missing-file")
+          .map((f: any) => ({ path: f.filePath, index: Number(f.collectionIndex ?? 0) || 0 }))
+      );
+    } catch {}
 
     /* 匿名使用统计：设备标识 + 本地队列只在 data/ 下，启动后后台定时上报 */
     let appVersion = "";

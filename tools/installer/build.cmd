@@ -17,6 +17,7 @@ if not exist "%OUT%" mkdir "%OUT%"
 
 "%CSC%" /nologo /target:winexe /codepage:65001 /optimize+ ^
   /out:"%OUT%\FontDeck-Setup.exe" ^
+  /win32icon:"%ROOT%\assets\icon\FontDeck.ico" ^
   /r:System.dll /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
   /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
   "%~dp0FontDeckSetup.cs"
