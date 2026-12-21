@@ -1272,7 +1272,7 @@ body[data-pane="recover"] .tabs {
   font-size: 11.5px;
   line-height: 1.45;
   text-align: left;
-  cursor: pointer;
+  cursor: default;
 }
 
 .rec-online-item:hover {
@@ -1298,13 +1298,36 @@ body[data-pane="recover"] .tabs {
   white-space: nowrap;
 }
 
+.rec-online-item[hidden] {
+  display: none;
+}
+
 .rec-online-go {
   order: 3;
   flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  background: none;
   color: var(--accent);
+  font-family: inherit;
   font-size: 10.5px;
   font-weight: 600;
+  line-height: inherit;
   white-space: nowrap;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.rec-online-go:hover {
+  color: #3b33c9;
+}
+
+.rec-online-go:disabled {
+  color: var(--faint);
+  cursor: default;
+  text-decoration: none;
+  opacity: 0.75;
 }
 
 .rec-online-sub {
@@ -1316,6 +1339,56 @@ body[data-pane="recover"] .tabs {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 在线候选默认只露前 3 个，其余收起；展开/收起按钮放在列表下面 */
+.rec-online-more {
+  display: block;
+  margin-top: 5px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.rec-online-more:hover {
+  color: #3b33c9;
+}
+
+/* 在线候选点「下载」后的内联进度：复用字体找回的 .fix-row / .fix-prog */
+.rec-online-prog {
+  margin-top: 7px;
+}
+
+.rec-online-prog:empty {
+  display: none;
+}
+
+.rec-online-prog .fix-row {
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.78);
+  box-shadow: none;
+}
+
+.rec-online-prog .fix-row .fix-name {
+  font-size: 12px;
+}
+
+.rec-online-prog .fix-row .fix-state {
+  font-size: 10.5px;
+}
+
+.rec-online-prog .fix-prog {
+  padding-top: 7px;
 }
 
 

@@ -2819,3 +2819,29 @@ apply-trace 里新增 `lift / dy / resid / fixed / boxH/size`：
 - 打包：复用 1.2.0 stage 的 runtime 与 node_modules，`python scripts/build-release.py --reuse-runtime --skip-npm` → `FontDeck-1.2.1.zip`（150.38 MB）、`FontDeck-1.2.1-update.zip`（17.35 MB）；安装器 `build/dist/FontDeck-Setup.exe`（124928 字节，约 122 KB）。抽查 VERSION/package.json/manifest 均为 1.2.1，`likefont.ts` / 新 host.jsx / `app.js?v=99` 在包内。
 - 官网：首页只突出新增「字体在线找回」（首屏提示、字体找回卡片、详细功能列表与隐私说明），版本号静态回退改 v1.2.1；版本更新详情页新增 1.2.1 完整条目（1.2.0 去掉「最新」）；下载页同步 1.2.1 文件名/日期和安装器大小，功能页同步版本号、在线识字体说明与隐私措辞。
 - 发布：GitHub Release v1.2.1（3 个资产：完整包 / 增量包 / 新版安装器）；代码与官网源码推送 main；官网部署到 Cloudflare Pages `fontdeck-site`。
+
+### 恢复转曲在线识字体交互优化（2026-12-21）
+
+- 需求：字体识别置信度高时不要每次都主动在线查询；候选下方只保留「本机没有原字体？在线查询」，点击直接在当前页启动在线比对，不再跳「字体找回」；在线候选默认只显示前 3 个、其余收起；候选右侧「去字体找回」改为「下载」，复用字体找回的下载安装流程。
+- 自动触发：`doMatchFont` 以服务端原始匹配分 `top[0].score < 0.9` 作为「识别低于 90%」的阈值（面板下拉的 Top1 相对百分比恒为 100%，不能直接拿 `rel` 判断）。高置信结果不自动请求 `/api/recover/likefont`，只保留手动「在线查询」；低于阈值仍在后台自动查。字体刚安装返回重新比对时不自动重查（`recSkipAutoOnlineOnce`），避免低分结果反复请求识字体网。
+- 在线查询：`runLikeFont` 的结果改为前 3 条展示 +「展开其余 N 个 / 收起」；候选右侧按钮改「下载」；点击后 `recOnlineDownload` 先按候选 `title` 调 `/api/fontke/search` 取 `best`，再复用 `fixInstallDirect` 的登录（未登录弹二维码）→ 下载 → 解压 → 安装步骤条，进度卡片内联显示在在线候选下方；安装成功后带 `recInstalledHint` 在当前页重新比对并自动选中新字体，不跳页、不反复触发自动在线查询。`fixInstallDirect` 新增可选 `onInstalled / onError` 回调，原有字体找回页调用保持原行为；同时只允许一个在线下载任务（`recOnlineDlBusy`）。
+- 文案与样式：`app.js` 在线提示/错误文案与 `likefont.ts` 里的「去字体找回」统一改为「在线查询」；`style.css` 新增 `.rec-online-more`、`.rec-online-go` 按钮重置/禁用态、`.rec-online-prog` 内联进度卡片与窄面板约束；静态资源版本 `style.css?v=98`、`app.js?v=100`。`index.html` 资源版本同步。
+- 验证：本地 47625 测试服务 + 浏览器 harness（模拟 CEP 几何/匹配/识字体/字客网接口）验证：高置信度（1.42）不自动出在线候选，点「在线查询」出现 5 个候选且只展示前 3 个 +「展开其余 2 个」，展开/收起正常；点击「下载」走完搜索→登录检查→下载安装→重新比对，自动选中新装 `FakeFont` 且再次比对未重复自动在线查询；低置信度（0.72）自动出现在线候选。`node --check app.js` 通过；320px 容器下在线候选 `scrollWidth === clientWidth` 无横向溢出。未升版本号、未打包/发版；为便于本机在 Illustrator 里直接验收，已把 `apps/web` 三个文件（及 `likefont.ts`）同步到本机安装目录 `AppData\Local\FontDeck\app\1.2.1` 的对应位置，关闭并重新打开 FontDeck 面板即可加载新前端（服务端文案待下次重启服务生效）。
+
+### 修复扫码登录确认后卡在「已扫码，请在手机上确认」（2026-12-21）
+
+- 现象：用户点在线候选「下载」后弹出字客网微信登录二维码，手机扫码确认后，面板一直停在「已扫码，请在手机上确认」，底部步骤停在「登录验证 检查登录状态…」，不会继续下载。
+- 根因：`fontke-login-debug.log` 显示 03:10:07 已收到微信回调 `200` 并写入 `fkc_fksid`，03:10:14 已跳回 `/user/`，之后 `checkLoginStatus()` 卡在 `isLoggedIn()`（`/ajax/user_info` 偶发挂住，且 `rawFetch` 没有超时）。前端 `showQrLogin()` 是单请求串行轮询，那个 `/api/fontke/login/status` 请求永不返回，导致后续轮询发不出去、界面永远停在扫码态；实际会话此时已经登录成功（03:13 手动调 `login/check` 返回 `loggedIn:true`）。
+- 修复：
+  - `fontke.ts` 的 `rawFetch` 增加 `AbortController` 超时：普通/登录请求默认 20 秒，`pollLogin` 10 秒、`isLoggedIn`/回跳 15 秒、字体下载 180 秒；超时抛出「字客网响应超时，请稍后重试」。
+  - `checkLoginStatus()` 改为状态机 + 后台确认：扫码回调返回 `200` 时立即把阶段置为 `confirming` 并在后台跑「延迟 5 秒 → 跳回落地页 → user_info 确认」，`/api/fontke/login/status` 每次立刻回当前阶段；确认失败或请求超时不挂死，下一次轮询自动重试；成功阶段缓存为 `success`，新二维码 `getLoginQr()` 用代数 `qrGen` 重置旧后台任务。
+  - `app.js` 的 `showQrLogin()` 单次状态请求加 15 秒 `AbortController` 超时，超时/报错继续下一轮轮询；静态资源 `app.js?v=101`。
+- 验证：`node --check app.js`、`tsc --noEmit` 通过；同步到本机安装目录并重启服务后，`GET /api/fontke/login/check` 返回 `{"ok":true,"loggedIn":true}`（283ms），已保存的登录态有效。重新打开面板后直接点下载即可继续，无需重新扫码；若再触发扫码，确认后由后台确认任务更新为 `success`。
+
+## 发版 1.2.2（2026-12-21）
+
+- 版本号：`package.json` 1.2.1 → **1.2.2**；`apps/cep/CSXS/manifest.xml` 三处同步 1.2.2 / 1.2.2.0。`CHANGELOG.md` 1.2.2 去掉「（待发版）」并写日期 2026-12-21，`build/release-notes.md` 为对应发版说明。
+- 打包：复用 1.2.1 stage 的 runtime 与 node_modules，`python scripts/build-release.py --reuse-runtime --skip-npm` → `FontDeck-1.2.2.zip`（150.39 MB）、`FontDeck-1.2.2-update.zip`（17.35 MB）。抽查 VERSION/package.json/manifest 均为 1.2.2，`app.js?v=101`、`style.css?v=98` 与登录超时修复在包内。
+- 官网：版本更新详情页新增 1.2.2 完整条目（1.2.1 去掉「最新」）；首页版本号更新为 v1.2.2，只更新「字体在线找回」相关文案，其余更新放版本详情；下载页同步 1.2.2 文件名/日期，功能页同步「在线查询」与候选下载说明。
+- 发布：GitHub Release v1.2.2（完整包 / 增量包 / 安装器）；代码与官网源码推送 main；官网部署到 Cloudflare Pages `fontdeck-site`。
+- 本机面板：`manifest.xml` / `boot.js` / `host.jsx` 同步到 CEP 扩展目录 `com.fontdeck.panel`。

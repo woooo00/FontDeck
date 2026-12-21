@@ -111,7 +111,13 @@ type OnProgress = (got: number, total: number) => void;
 
 async function rawFetch(
   urlStr: string,
-  opts: { method?: string; referer?: string; body?: string; onProgress?: OnProgress } = {}
+  opts: {
+    method?: string;
+    referer?: string;
+    body?: string;
+    onProgress?: OnProgress;
+    timeoutMs?: number;
+  } = {}
 ): Promise<Resp> {
   const headers: Record<string, string> = {
     "user-agent": UA,
@@ -125,49 +131,73 @@ async function rawFetch(
     if (opts.body != null) headers["content-type"] = "application/x-www-form-urlencoded; charset=UTF-8";
   }
 
-  const res = await fetch(urlStr, {
-    method: opts.method || "GET",
-    headers,
-    body: opts.body,
-    redirect: "manual",
-  });
-  storeSetCookies(res.headers);
-  let bytes: Buffer;
-  if (opts.onProgress && res.body) {
-    /* 有进度回调时边收边报，面板进度条才能真实往前走 */
-    const total = Number(res.headers.get("content-length") || 0) || 0;
-    const reader = (res.body as ReadableStream<Uint8Array>).getReader();
-    const chunks: Buffer[] = [];
-    let got = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.length) {
-        chunks.push(Buffer.from(value));
-        got += value.length;
-        try {
-          opts.onProgress(got, total);
-        } catch {
-          /* 进度回调出错不能影响下载本身 */
+  /*
+   * 所有请求都必须有超时：实测登录确认时 /ajax/user_info 偶发挂住，
+   * 没有超时会让 /api/fontke/login/status 永远不回包，前端扫码弹窗就卡在
+   * 「已扫码，请在手机上确认」不再轮询。下载字体文件给足时间，其余 10 秒。
+   */
+  const timeoutMs = opts.timeoutMs ?? (opts.onProgress ? 180000 : 20000);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(urlStr, {
+      method: opts.method || "GET",
+      headers,
+      body: opts.body,
+      redirect: "manual",
+      signal: ctrl.signal,
+    });
+    storeSetCookies(res.headers);
+    let bytes: Buffer;
+    if (opts.onProgress && res.body) {
+      /* 有进度回调时边收边报，面板进度条才能真实往前走 */
+      const total = Number(res.headers.get("content-length") || 0) || 0;
+      const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+      const chunks: Buffer[] = [];
+      let got = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length) {
+          chunks.push(Buffer.from(value));
+          got += value.length;
+          try {
+            opts.onProgress(got, total);
+          } catch {
+            /* 进度回调出错不能影响下载本身 */
+          }
         }
       }
+      bytes = Buffer.concat(chunks);
+    } else {
+      bytes = Buffer.from(await res.arrayBuffer());
     }
-    bytes = Buffer.concat(chunks);
-  } else {
-    bytes = Buffer.from(await res.arrayBuffer());
+    return {
+      status: res.status,
+      headers: res.headers,
+      bytes,
+      text: bytes.toString("utf-8"),
+      url: urlStr,
+    };
+  } catch (e: any) {
+    if (e && (e.name === "AbortError" || e.name === "TimeoutError")) {
+      throw new Error("字客网响应超时，请稍后重试");
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
   }
-  return {
-    status: res.status,
-    headers: res.headers,
-    bytes,
-    text: bytes.toString("utf-8"),
-    url: urlStr,
-  };
 }
 
 async function request(
   urlStr: string,
-  opts: { method?: string; referer?: string; body?: string; onProgress?: OnProgress } = {}
+  opts: {
+    method?: string;
+    referer?: string;
+    body?: string;
+    onProgress?: OnProgress;
+    timeoutMs?: number;
+  } = {}
 ): Promise<Resp> {
   let current = urlStr;
   for (let hop = 0; hop < 10; hop++) {
@@ -358,7 +388,10 @@ export function searchVariants(query: string): string[] {
 
 /** 建立登录会话并返回二维码 PNG 字节。 */
 export async function getLoginQr(returnUrl?: string): Promise<Buffer> {
+  qrGen++;
   qrPhase = "idle";
+  confirmTask = null;
+  confirmTries = 0;
   loginReturnUrl = returnUrl || "/user/";
   const fwd = encodeURIComponent(loginReturnUrl);
   /* forward 会落到 fkc_forward Cookie，服务端按它决定扫码成功后跳回哪里 */
@@ -384,6 +417,7 @@ export async function pollLogin(): Promise<LoginPollResult> {
   const r = await request(`${BASE}/oauth/wxfkrz/response`, {
     method: "POST",
     referer: `${BASE}/oauth/wxfkrz`,
+    timeoutMs: 10000,
   });
   const code = r.text.trim();
   dbg(
@@ -403,7 +437,10 @@ export async function pollLogin(): Promise<LoginPollResult> {
 
 /** 是否已登录：登录态下头部不会再出现 /user/login 链接。 */
 export async function isLoggedIn(): Promise<boolean> {
-  const r = await request(`${BASE}/ajax/user_info`, { referer: `${BASE}/` });
+  const r = await request(`${BASE}/ajax/user_info`, {
+    referer: `${BASE}/`,
+    timeoutMs: 15000,
+  });
   return !r.text.includes("/user/login");
 }
 
@@ -411,8 +448,11 @@ export async function isLoggedIn(): Promise<boolean> {
 /* 扫码后的登录确认：扫码成功 ≠ 会话已坐实，需延迟 5 秒再刷新页面确认      */
 /* ------------------------------------------------------------------ */
 
-let qrPhase: "idle" | "confirming" = "idle";
+let qrPhase: "idle" | "confirming" | "success" = "idle";
 let loginReturnUrl = "/user/";
+let qrGen = 0;
+let confirmTask: Promise<void> | null = null;
+let confirmTries = 0;
 
 export type LoginCheckResult =
   | { state: "waiting" }
@@ -422,34 +462,73 @@ export type LoginCheckResult =
   | { state: "failed"; code: string };
 
 /**
- * 面板轮询用的登录状态检查。
- * 微信回调返回 200/230 只代表「扫完码」，真正的会话 Cookie 还要等服务器落地；
- * 因此看到成功后就延迟 5 秒、刷新首页、再用 user_info 确认，确认通过才报 success。
+ * 扫码确认放到后台任务里做：/login/status 每次都立刻回当前阶段，
+ * 不再在 HTTP 请求里 await「5 秒等待 + 跳回落地页 + user_info」整串。
+ * 之前这串一旦在 user_info 卡住，面板那一个 fetch 永远不回包，界面就
+ * 永远停在「已扫码，请在手机上确认」，后续轮询也发不出去。
  */
+async function runConfirm(gen: number): Promise<void> {
+  try {
+    await sleep(confirmTries === 0 ? 5000 : 1200);
+    if (gen !== qrGen || qrPhase !== "confirming") return;
+    const back = new URL(loginReturnUrl, BASE).toString();
+    try {
+      const home = await request(back, {
+        referer: `${BASE}/oauth/wxfkrz`,
+        timeoutMs: 15000,
+      });
+      dbg(
+        "after back(" + back + ") status=" + home.status +
+          " cookies=" + Object.keys(cookieJar).join(",") +
+          " setc=" + (home.headers.get("set-cookie") || "")
+      );
+    } catch (e: any) {
+      /* 刷新失败不致命，继续用 user_info 判定 */
+      dbg("back error=" + (e?.message ?? e));
+    }
+    if (gen !== qrGen || qrPhase !== "confirming") return;
+    let logged = false;
+    try {
+      logged = await isLoggedIn();
+      dbg("isLoggedIn=" + logged + " cookies=" + Object.keys(cookieJar).join(","));
+    } catch (e: any) {
+      /* 单次确认请求超时/抖动不能让整个轮询挂死；保持 confirming，让面板下一次继续查 */
+      dbg("isLoggedIn error=" + (e?.message ?? e));
+    }
+    if (gen !== qrGen || qrPhase !== "confirming") return;
+    if (logged) {
+      qrPhase = "success";
+      confirmTries = 0;
+    } else {
+      confirmTries++;
+    }
+  } finally {
+    /* 只有当前这一轮任务才清空；getLoginQr 换了新码时旧任务不能把新任务引用清掉 */
+    if (gen === qrGen) confirmTask = null;
+  }
+}
+
+function ensureConfirmRunning() {
+  if (qrPhase !== "confirming" || confirmTask) return;
+  const gen = qrGen;
+  confirmTask = runConfirm(gen).finally(function () {
+    if (gen === qrGen) confirmTask = null;
+  });
+}
+
+/** 面板轮询用的登录状态检查：只查一次并立即返回，确认流程在后台推进。 */
 export async function checkLoginStatus(): Promise<LoginCheckResult> {
   dbg("checkLoginStatus phase=" + qrPhase + " cookies=" + Object.keys(cookieJar).join(","));
+  if (qrPhase === "success") return { state: "success" };
   if (qrPhase === "idle") {
     const p = await pollLogin();
     if (p.state !== "success") return p;
     qrPhase = "confirming";
-    await sleep(5000);
-  } else {
-    await sleep(1500);
+    confirmTries = 0;
+    ensureConfirmRunning();
+    return { state: "confirming" };
   }
-  /* 后台跳回落地页，等价于页面 JS 的 location.replace(url)，把登录会话坐实 */
-  const back = new URL(loginReturnUrl, BASE).toString();
-  try {
-    const home = await request(back, { referer: `${BASE}/oauth/wxfkrz` });
-    dbg("after back(" + back + ") status=" + home.status + " cookies=" + Object.keys(cookieJar).join(",") + " setc=" + (home.headers.get("set-cookie") || ""));
-  } catch {
-    /* 刷新失败不致命，继续用 user_info 判定 */
-  }
-  const logged = await isLoggedIn();
-  dbg("isLoggedIn=" + logged + " cookies=" + Object.keys(cookieJar).join(","));
-  if (logged) {
-    qrPhase = "idle";
-    return { state: "success" };
-  }
+  ensureConfirmRunning();
   return { state: "confirming" };
 }
 

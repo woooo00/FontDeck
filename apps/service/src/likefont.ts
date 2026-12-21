@@ -251,7 +251,7 @@ export async function identifyByLikeFont(opts: {
     if (data.code === 444) {
       throw new LikeFontError(
         "auto-fail",
-        "识字体网没认出这些字，可点「去字体找回」手动搜"
+        "识字体网没认出这些字，可点「在线查询」重试"
       );
     }
     if (data.code !== 200) {
@@ -283,7 +283,7 @@ export async function identifyByLikeFont(opts: {
     if (!fonts.length) {
       throw new LikeFontError(
         "empty",
-        "识字体网没找到匹配字体，可点「去字体找回」手动搜"
+        "识字体网没找到匹配字体，可点「在线查询」重试"
       );
     }
     const result: LikeFontResult = { ok: true, glyphs: glyphTexts, fonts };
