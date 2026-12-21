@@ -28,6 +28,8 @@
   var FIRST_DELAY = 8000;                   /* 启动后 8 秒：等首屏扫描先跑完 */
   var TIMEOUT = 8000;                       /* 只用于查版本，下载另算 */
   var DOWNLOAD_TIMEOUT = 10 * 60 * 1000;
+  /* 自动更新失败时的兜底入口：直接打开官网下载页，不让用户自己找 GitHub */
+  var OFFICIAL_DOWNLOAD_URL = "https://fontdeck-site.pages.dev/download";
   var K_CHECKED = "fontdeck.update.checkedAt";
   var K_SKIP = "fontdeck.update.skip";
 
@@ -485,6 +487,16 @@
         close();
         /* 让老服务自己退出，否则端口一直被占着，重开 AI 也拉不起新版本 */
         postJson("/api/update/restart", {}).catch(function () { /* 服务已经退了也算成功 */ });
+        /*
+         * 老的面板壳里缓存着更新前的 ROOT 路径，如果一直开着，看门狗会把
+         * 刚退出的旧版本又拉起来（表现就是「明明装好了，版本号还是旧的」）。
+         * 等老服务退出后让顶层面板页重新加载，按 current 指针拉起新版本。
+         */
+        setTimeout(function () {
+          try {
+            window.parent.postMessage({ tag: "__fontdeck_bridge__", type: "reload" }, "*");
+          } catch (e) { /* 老面板壳不支持也没关系，重开 AI 也可 */ }
+        }, 1600);
       });
     }
   }
@@ -521,14 +533,14 @@
       row.appendChild(again);
     }
 
-    if (info.pageUrl) {
+    if (true) {
       var manual = document.createElement("button");
       manual.className = "btn";
       manual.type = "button";
       manual.textContent = "手动下载";
       manual.addEventListener("click", function () {
-        /* 只在自动更新失败时作为兜底出现，不是第二条常规路径 */
-        openUrl(info.pageUrl);
+        /* 只在自动更新失败时作为兜底出现，直接去官网下载页 */
+        openUrl(OFFICIAL_DOWNLOAD_URL);
       });
       row.appendChild(manual);
     }

@@ -333,7 +333,11 @@ class TunnelAgent extends https.Agent {
 
 type Res = { stream: NodeJS.ReadableStream; status: number; headers: Record<string, any> };
 
-function fetchStream(urlStr: string, proxyUrl: string): Promise<Res> {
+function fetchStream(
+  urlStr: string,
+  proxyUrl: string,
+  extraHeaders: Record<string, string> = {}
+): Promise<Res> {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
     const isHttps = u.protocol === "https:";
@@ -342,6 +346,7 @@ function fetchStream(urlStr: string, proxyUrl: string): Promise<Res> {
     const headers: Record<string, string> = {
       "User-Agent": "FontDeck-Updater",
       Accept: "*/*",
+      ...extraHeaders,
     };
 
     const done = (res: http.IncomingMessage) => {
@@ -412,16 +417,44 @@ function fetchStream(urlStr: string, proxyUrl: string): Promise<Res> {
   });
 }
 
-/** 下载到文件，自动跟随重定向。返回走过的跳转次数（便于排障） */
-async function downloadToFile(url: string, dest: string, proxyUrl: string): Promise<void> {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 从 Content-Range: bytes 100-999/1000 里取总大小 */
+function totalFromContentRange(v: any): number {
+  const m = /bytes\s+\d+-\d+\/(\d+)/i.exec(String(v || ""));
+  return m ? Number(m[1]) : 0;
+}
+
+/** 断点续传时先看上次落盘了多少字节 */
+function partialSize(file: string): number {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return 0;
+  }
+}
+
+/** 下载一次（自动跟随重定向）；从 offset 字节处续传，服务端不支持 Range 就从头下 */
+async function downloadOnce(
+  url: string,
+  dest: string,
+  proxyUrl: string,
+  resumeFrom: number
+): Promise<void> {
   let current = url;
+  let rangeStart = resumeFrom;
 
   for (let hop = 0; hop < 6; hop++) {
     /* 每一跳都校验域名：白名单地址 302 到别处同样要拦 */
     const verdict = checkDownloadUrl(current);
     if (!verdict.ok) throw new Error(verdict.error ?? "下载地址不合法");
 
-    const res = await fetchStream(current, proxyUrl);
+    const headers: Record<string, string> = {};
+    if (rangeStart > 0) headers.Range = `bytes=${rangeStart}-`;
+
+    const res = await fetchStream(current, proxyUrl, headers);
 
     if (res.status >= 300 && res.status < 400 && res.headers.location) {
       const next = new URL(String(res.headers.location), current).toString();
@@ -430,33 +463,64 @@ async function downloadToFile(url: string, dest: string, proxyUrl: string): Prom
       continue;
     }
 
-    if (res.status !== 200) {
+    /* Range 起点对不上（本地残留比文件还大之类）：丢掉残留，从头下 */
+    if (res.status === 416 && rangeStart > 0) {
       (res.stream as any).resume?.();
-      throw new Error("下载失败，服务器返回 HTTP " + res.status);
+      rangeStart = 0;
+      try {
+        fs.rmSync(dest, { force: true });
+      } catch {
+        /* ignore */
+      }
+      continue;
     }
 
-    const total = Number(res.headers["content-length"] || 0);
-    state.total = total;
-    state.received = 0;
+    if (res.status !== 200 && res.status !== 206) {
+      (res.stream as any).resume?.();
+      const err: any = new Error("下载失败，服务器返回 HTTP " + res.status);
+      err.httpStatus = res.status;
+      throw err;
+    }
+
+    const resuming = res.status === 206 && rangeStart > 0;
+    if (res.status === 206) {
+      const total = totalFromContentRange(res.headers["content-range"]);
+      if (total) state.total = total;
+    } else {
+      /* 服务端忽略了 Range：这次返回的是完整文件，必须清空重写 */
+      rangeStart = 0;
+      const total = Number(res.headers["content-length"] || 0);
+      if (total) state.total = total;
+    }
+    state.received = rangeStart;
 
     await new Promise<void>((resolve, reject) => {
-      const out = fs.createWriteStream(dest);
-      let received = 0;
+      const out = fs.createWriteStream(dest, { flags: resuming ? "a" : "w" });
+      let received = rangeStart;
+      let settled = false;
+      const fail = (e: Error) => {
+        if (settled) return;
+        settled = true;
+        out.destroy();
+        reject(e);
+      };
 
       res.stream.on("data", (chunk: Buffer) => {
         received += chunk.length;
         state.received = received;
       });
-      res.stream.on("error", (e: Error) => {
-        out.destroy();
-        reject(e);
+      res.stream.on("error", (e: Error) => fail(e));
+      res.stream.on("aborted", () => fail(new Error("下载连接中断")));
+      out.on("error", (e) => fail(e));
+      out.on("finish", () => {
+        if (settled) return;
+        settled = true;
+        resolve();
       });
-      out.on("error", reject);
-      out.on("finish", () => resolve());
       res.stream.pipe(out);
     });
 
-    /* 长度对不上说明传输被截断了，装下去就是个坏包 */
+    /* 长度对不上说明传输被截断了：保留已下载部分，下一轮用 Range 续传 */
     if (state.total && state.received !== state.total) {
       throw new Error("下载不完整（" + state.received + " / " + state.total + " 字节）");
     }
@@ -464,6 +528,54 @@ async function downloadToFile(url: string, dest: string, proxyUrl: string): Prom
   }
 
   throw new Error("重定向次数过多");
+}
+
+/**
+ * 下载到文件，自动重试 + 断点续传。
+ *
+ * 国内直连 GitHub 时 github.com 和 release-assets.githubusercontent.com
+ * 偶发 ECONNRESET / 连接超时（常见于连接刚建立就被重置，一个字节都没下到）。
+ * 以前一次失败就直接报错，用户只能反复点重试；现在自动重试最多 5 次，
+ * 中途断了就带 Range 从断点接着下，只有地址不合法或 401/403/404 才立即放弃。
+ */
+async function downloadToFile(url: string, dest: string, proxyUrl: string): Promise<void> {
+  const MAX_ATTEMPTS = 5;
+  let lastErr: any = null;
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    let offset = partialSize(dest);
+    if (state.total && offset >= state.total) {
+      /* 上一次其实已经下满了，只是收尾时出错；交给下面的 sha256 校验判断 */
+      return;
+    }
+    try {
+      await downloadOnce(url, dest, proxyUrl, offset);
+      return;
+    } catch (e: any) {
+      lastErr = e;
+      const msg = String(e?.message || e);
+      const status = Number(e?.httpStatus || 0);
+      const permanent =
+        /下载地址不合法|下载地址不在允许|下载地址必须|版本|重定向次数/.test(msg) ||
+        status === 401 ||
+        status === 403 ||
+        status === 404;
+      if (permanent || attempt >= MAX_ATTEMPTS) break;
+
+      /* 连接被重置/超时/断开都值得再试；退避 0.8s、1.6s、2.4s、3.2s */
+      try {
+        console.log(`[update] 下载失败（第 ${attempt}/${MAX_ATTEMPTS} 次）：${msg}，准备重试`);
+      } catch {
+        /* ignore */
+      }
+      await sleep(800 * attempt);
+    }
+  }
+
+  const msg = String(lastErr?.message || lastErr || "未知错误");
+  throw new Error(
+    `下载更新包失败：${msg}。已自动重试 ${MAX_ATTEMPTS} 次，可点「手动下载」去官网下载页面。`
+  );
 }
 
 /* ------------------------------------------------------------------ 安装 */

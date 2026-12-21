@@ -132,7 +132,7 @@
         var diag =
             "<div style=\"margin-top:16px;font-size:11px;color:#a0a0aa;line-height:1.9;\">" +
             "Node 运行时：" + (nodeRequire() ? "可用" : "不可用") + "<br>" +
-            "启动器：" + (nodeRequire() && nodeRequire()("fs").existsSync(LAUNCHER) ? "就绪" : "缺失") + "<br>" +
+            "启动器：" + (nodeRequire() && nodeRequire()("fs").existsSync(resolveRoot() + "\\launcher.pyw") ? "就绪" : "缺失") + "<br>" +
             "启动方式：" + (spawned ? "已静默调用，但服务没响应" : "未能调用静默通道") +
             "</div>";
 
@@ -194,10 +194,17 @@
         try {
             var fs = req("fs");
             var cp = req("child_process");
-            if (!fs.existsSync(PYTHONW) || !fs.existsSync(LAUNCHER)) return false;
+            /*
+             * 每次都重新读 current 指针：面板壳一直开着的时候，服务端可能刚
+             * 完成升级并改了指针。如果还用加载页面时缓存的 ROOT，看门狗会把
+             * 旧版本重新拉起来，用户重开面板还是旧版本。
+             */
+            var root = resolveRoot();
+            var launcher = root + "\\launcher.pyw";
+            if (!fs.existsSync(PYTHONW) || !fs.existsSync(launcher)) return false;
 
-            var child = cp.spawn(PYTHONW, [LAUNCHER], {
-                cwd: ROOT,
+            var child = cp.spawn(PYTHONW, [launcher], {
+                cwd: root,
                 detached: true,
                 stdio: "ignore",
                 windowsHide: true
@@ -225,7 +232,7 @@
                 reachable: !!extra.reachable,
                 hostVersion: window.__adobe_cep__ ? String(window.__adobe_cep__.getHostEnvironment()) : null
             };
-            fs.writeFileSync(ROOT + "\\data\\boot-diag.json", JSON.stringify(info, null, 2));
+            fs.writeFileSync(resolveRoot() + "\\data\\boot-diag.json", JSON.stringify(info, null, 2));
         } catch (e) {
             /* ignore */
         }

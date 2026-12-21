@@ -2845,3 +2845,11 @@ apply-trace 里新增 `lift / dy / resid / fixed / boxH/size`：
 - 官网：版本更新详情页新增 1.2.2 完整条目（1.2.1 去掉「最新」）；首页版本号更新为 v1.2.2，只更新「字体在线找回」相关文案，其余更新放版本详情；下载页同步 1.2.2 文件名/日期，功能页同步「在线查询」与候选下载说明。
 - 发布：GitHub Release v1.2.2（完整包 / 增量包 / 安装器）；代码与官网源码推送 main；官网部署到 Cloudflare Pages `fontdeck-site`。
 - 本机面板：`manifest.xml` / `boot.js` / `host.jsx` 同步到 CEP 扩展目录 `com.fontdeck.panel`。
+
+### 修复自动更新下载 ECONNRESET 与升级后回到旧版（2026-12-21）
+
+- 现象：1.2.1 面板提示 1.2.2 更新，下载报 `read ECONNRESET`；但本机 `current` 实际已指向 `app\1.2.2-r1797834469420`，运行中的服务却还是 `app\1.2.1`，顶栏仍显示 v1.2.1。
+- 根因 1：`updater.ts` 下载只尝试一次，直连 GitHub 握手偶发被重置就直接失败（`api.log` 显示 12:10 曾成功装好 1.2.2，14:34 再次尝试时在下载阶段失败）。
+- 根因 2：面板壳 `boot.js` 在加载时把 `ROOT` 写死为 `app\1.2.1`，更新后旧服务退出，老面板的 `watch()` 探活发现服务没了，又按旧 ROOT 拉起 1.2.1，导致版本看起来没更新。
+- 修复：`updater.ts` 自动重试 5 次 + `Range` 断点续传（416/忽略 Range 自动从头下，401/403/404 不重试），最终失败文案带「手动下载」提示；`update.js` 手动下载按钮改为打开官网下载页 `https://fontdeck-site.pages.dev/download`（`update.js?v=7`）；`boot.js` 每次 `spawnSilently()` 重新解析 `current` 指针（`boot.js?v=6`）；`bridge.js` 支持 `reload` 消息，更新完成后重载顶层面板壳。
+- 本机：已同步补丁到 `app\1.2.2`、`app\1.2.2-r1797834469420` 与 CEP 扩展目录，并重启服务确认 `/api/update/info` 返回 `current: 1.2.2`。未升版本号、未重新打包/推送。

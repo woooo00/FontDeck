@@ -45,6 +45,19 @@
         }
 
         /*
+         * 更新装完后重启面板壳：重新读取 current 指针，拉起新版本服务，
+         * 避免一直开着的旧面板看门狗把旧版本又拉回来。
+         */
+        if (d.type === "reload") {
+            setTimeout(function () {
+                try {
+                    window.location.reload();
+                } catch (err) { /* ignore */ }
+            }, 30);
+            return;
+        }
+
+        /*
          * 打开外部链接。
          *
          * CEP 的 window.open 会被拦（面板里点了没反应），必须走宿主接口。
